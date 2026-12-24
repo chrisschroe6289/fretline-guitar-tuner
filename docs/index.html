@@ -149,6 +149,7 @@
       justify-content: center;
     }
 
+    /* Driven directly at 60fps by One-Euro + rAF interpolation for silky zero-stutter tracking */
     .needle-anchor {
       position: absolute;
       left: 148px;
@@ -156,7 +157,7 @@
       width: 4px;
       height: 220px;
       pointer-events: none;
-      transition: transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: transform;
     }
 
     .needle-shaft {
@@ -270,7 +271,7 @@
       bottom: 0;
       width: 2.5px;
       background: var(--amber);
-      left: 10%;
+      left: 8%;
     }
 
     .meter-sub {
@@ -505,7 +506,7 @@
     <header class="topbar">
       <div>
         <div class="brand">FRETLINE</div>
-        <div class="subtitle">PRECISION GUITAR TUNER</div>
+        <div class="subtitle">SPECTRAL HARMONIC TUNER v2</div>
       </div>
       <button id="micBtn" class="mic-btn" type="button">
         <span class="mic-dot"></span>
@@ -558,16 +559,16 @@
 
       <div class="meter-wrap">
         <div class="meter-labels tabular">
-          <span id="inputDbLabel">Input: −64 dBFS</span>
-          <span id="floorDbLabel">Noise floor: −58 dBFS</span>
+          <span id="inputDbLabel">Input: −70 dBFS</span>
+          <span id="floorDbLabel">Room floor: −66 dBFS</span>
         </div>
         <div class="meter-track">
           <div id="meterFill" class="meter-fill"></div>
           <div id="meterFloor" class="meter-floor"></div>
         </div>
         <div class="meter-sub">
-          <span>48–1350 Hz guitar band-pass</span>
-          <span id="clarityLabel" class="tabular">Clarity: —</span>
+          <span>FFT harmonic comb + One-Euro filter</span>
+          <span id="snrLabel" class="tabular">Peak SNR: —</span>
         </div>
       </div>
     </section>
@@ -625,212 +626,354 @@
     const PROFILES = {
       studio: {
         label: 'Ultra Sensitive',
-        description: 'Picks up whisper-quiet acoustic & unamplified electric strings (~−58 dBFS).',
-        minRms: 0.0012, snrMultiplier: 1.35, minClarity: 0.80, highClarityBypass: 0.89, confirmFrames: 2,
+        description: 'Maximum sensitivity (~−70 dBFS) for quiet acoustic or unamplified electric guitars.',
+        minRms: 0.0003, peakMinSnrDb: 6.5, minCombScore: 14, floorWeight: 1.0, confirmFrames: 2,
       },
       balanced: {
         label: 'Balanced',
-        description: 'High sensitivity with active ambient room noise rejection.',
-        minRms: 0.0018, snrMultiplier: 1.65, minClarity: 0.83, highClarityBypass: 0.91, confirmFrames: 2,
+        description: 'High sensitivity with spectral background-noise rejection (recommended).',
+        minRms: 0.0005, peakMinSnrDb: 8.5, minCombScore: 20, floorWeight: 1.25, confirmFrames: 2,
       },
       stage: {
         label: 'Noisy Room',
-        description: 'Strong rejection for fans, chatter, AC, or noisy rooms.',
-        minRms: 0.0045, snrMultiplier: 2.35, minClarity: 0.87, highClarityBypass: 0.94, confirmFrames: 3,
+        description: 'Filters out TV, fans, AC, and chatter while staying sensitive to guitar harmonics.',
+        minRms: 0.0008, peakMinSnrDb: 11.0, minCombScore: 28, floorWeight: 1.6, confirmFrames: 3,
       },
     };
 
-    function makeHighPass(cutoffHz, sr) {
-      const w0 = (2 * Math.PI * cutoffHz) / sr, c = Math.cos(w0), s = Math.sin(w0), a = s / Math.SQRT2, a0 = 1 + a;
-      return { b0: (1 + c) / (2 * a0), b1: -(1 + c) / a0, b2: (1 + c) / (2 * a0), a1: (-2 * c) / a0, a2: (1 - a) / a0 };
-    }
-    function makeLowPass(cutoffHz, sr) {
-      const w0 = (2 * Math.PI * cutoffHz) / sr, c = Math.cos(w0), s = Math.sin(w0), a = s / Math.SQRT2, a0 = 1 + a;
-      return { b0: (1 - c) / (2 * a0), b1: (1 - c) / a0, b2: (1 - c) / (2 * a0), a1: (-2 * c) / a0, a2: (1 - a) / a0 };
-    }
-    function filtfilt(input, coeffs, padLen) {
-      const n = input.length, pad = Math.min(padLen, n - 1), total = n + pad * 2;
-      const padded = new Float32Array(total);
-      const first = input[0], last = input[n - 1];
-      for (let i = 0; i < pad; i++) padded[i] = 2 * first - input[pad - i];
-      padded.set(input, pad);
-      for (let i = 0; i < pad; i++) padded[pad + n + i] = 2 * last - input[n - 2 - i];
+    // --- Cached Radix-2 FFT + Hann Window ---
+    const fftCache = new Map();
+    const hannCache = new Map();
 
-      const { b0, b1, b2, a1, a2 } = coeffs;
-      const fwd = new Float32Array(total);
-      let x1 = padded[0], x2 = x1, y1 = x1, y2 = x1;
-      for (let i = 0; i < total; i++) {
-        const x0 = padded[i];
-        const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-        fwd[i] = y0; x2 = x1; x1 = x0; y2 = y1; y1 = y0;
+    function getFftPlan(size) {
+      let plan = fftCache.get(size);
+      if (plan) return plan;
+      const levels = Math.log2(size);
+      const bitRev = new Uint32Array(size);
+      for (let i = 0; i < size; i++) {
+        let x = i, rev = 0;
+        for (let b = 0; b < levels; b++) { rev = (rev << 1) | (x & 1); x >>= 1; }
+        bitRev[i] = rev;
       }
-      const bwd = new Float32Array(total);
-      x1 = fwd[total - 1]; x2 = x1; y1 = x1; y2 = x1;
-      for (let i = total - 1; i >= 0; i--) {
-        const x0 = fwd[i];
-        const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-        bwd[i] = y0; x2 = x1; x1 = x0; y2 = y1; y1 = y0;
+      const half = size >> 1;
+      const cosTable = new Float32Array(half);
+      const sinTable = new Float32Array(half);
+      for (let i = 0; i < half; i++) {
+        const a = (-2 * Math.PI * i) / size;
+        cosTable[i] = Math.cos(a);
+        sinTable[i] = Math.sin(a);
       }
-      return bwd.subarray(pad, pad + n);
+      plan = { size, bitRev, cosTable, sinTable };
+      fftCache.set(size, plan);
+      return plan;
     }
-    function applyGuitarBandpass(samples, sr) {
+
+    function getHann(len) {
+      let w = hannCache.get(len);
+      if (w) return w;
+      w = new Float32Array(len);
+      const d = Math.max(1, len - 1);
+      for (let i = 0; i < len; i++) w[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / d));
+      hannCache.set(len, w);
+      return w;
+    }
+
+    function fftInPlace(re, im, plan) {
+      const { size, bitRev, cosTable, sinTable } = plan;
+      for (let i = 0; i < size; i++) {
+        const j = bitRev[i];
+        if (j > i) {
+          let t = re[i]; re[i] = re[j]; re[j] = t;
+          t = im[i]; im[i] = im[j]; im[j] = t;
+        }
+      }
+      for (let step = 2; step <= size; step <<= 1) {
+        const halfStep = step >> 1;
+        const tableStep = size / step;
+        for (let i = 0; i < size; i += step) {
+          let tw = 0;
+          for (let j = 0; j < halfStep; j++) {
+            const k = i + j, l = k + halfStep;
+            const wr = cosTable[tw], wi = sinTable[tw];
+            const tr = wr * re[l] - wi * im[l];
+            const ti = wr * im[l] + wi * re[l];
+            re[l] = re[k] - tr; im[l] = im[k] - ti;
+            re[k] += tr; im[k] += ti;
+            tw += tableStep;
+          }
+        }
+      }
+    }
+
+    function computeNormalizedSpectrum(samples, sr, ambientBinFloor, floorWeight) {
       const n = samples.length;
+      const fftSize = 16384; // 4x zero-padded 4096-sample Hann FFT (~2.9 Hz/bin at 48kHz)
       let mean = 0;
       for (let i = 0; i < n; i++) mean += samples[i];
       mean /= n;
-      const centered = new Float32Array(n);
-      for (let i = 0; i < n; i++) centered[i] = samples[i] - mean;
-      const pad = Math.min(512, Math.floor(n / 4));
-      return filtfilt(filtfilt(centered, makeHighPass(48, sr), pad), makeLowPass(Math.min(1350, sr * 0.4), sr), pad);
+
+      const win = getHann(n);
+      const re = new Float32Array(fftSize);
+      const im = new Float32Array(fftSize);
+      let energy = 0;
+      for (let i = 0; i < n; i++) {
+        const v = samples[i] - mean;
+        energy += v * v;
+        re[i] = v * win[i];
+      }
+      const rms = Math.sqrt(energy / n);
+      fftInPlace(re, im, getFftPlan(fftSize));
+
+      const binHz = sr / fftSize;
+      const maxBin = Math.min(fftSize >> 1, Math.ceil(2600 / binHz) + 24);
+      const mag = new Float32Array(maxBin + 1);
+      const norm = 2 / n;
+      for (let k = 0; k <= maxBin; k++) mag[k] = Math.hypot(re[k], im[k]) * norm;
+
+      const prefix = new Float64Array(maxBin + 2);
+      for (let k = 0; k <= maxBin; k++) prefix[k + 1] = prefix[k] + mag[k];
+
+      const innerGuard = Math.max(3, Math.round(18 / binHz));
+      const outerSpan = Math.max(innerGuard + 6, Math.round(75 / binHz));
+      const snrDb = new Float32Array(maxBin + 1);
+      const absFloor = 1e-6;
+
+      for (let k = 2; k < maxBin; k++) {
+        const ls = Math.max(1, k - outerSpan), le = Math.max(ls, k - innerGuard);
+        const rs = Math.min(maxBin, k + innerGuard + 1), reIdx = Math.min(maxBin + 1, k + outerSpan + 1);
+        const cnt = (le - ls) + (reIdx - rs);
+        const localMean = cnt > 0 ? ((prefix[le] - prefix[ls]) + (prefix[reIdx] - prefix[rs])) / cnt : absFloor;
+        const learned = ambientBinFloor && k < ambientBinFloor.length ? ambientBinFloor[k] * floorWeight : 0;
+        const effFloor = Math.max(localMean, learned, absFloor);
+        const ratio = mag[k] / effFloor;
+        snrDb[k] = ratio > 1 ? 20 * Math.log10(ratio) : 0;
+      }
+      return { mag, snrDb, binHz, maxBin, rms };
     }
-    function computeRms(samples) {
-      let e = 0;
-      for (let i = 0; i < samples.length; i++) e += samples[i] * samples[i];
-      return Math.sqrt(e / Math.max(1, samples.length));
+
+    function interpPeak(mag, bin, binHz) {
+      if (bin <= 1 || bin >= mag.length - 1) return bin * binHz;
+      const m0 = Math.log(Math.max(1e-12, mag[bin - 1]));
+      const m1 = Math.log(Math.max(1e-12, mag[bin]));
+      const m2 = Math.log(Math.max(1e-12, mag[bin + 1]));
+      const denom = m0 - 2 * m1 + m2;
+      if (Math.abs(denom) < 1e-12) return bin * binHz;
+      const delta = Math.max(-0.5, Math.min(0.5, 0.5 * ((m0 - m2) / denom)));
+      return (bin + delta) * binHz;
     }
-    function detectPitchYIN(signal, sr, minRms) {
-      const rms = computeRms(signal);
-      if (rms < minRms) return null;
-      const n = signal.length, half = Math.floor(n / 2);
-      const minTau = Math.max(2, Math.floor(sr / 1200));
-      const maxTau = Math.min(half - 1, Math.ceil(sr / 58));
-      const cmndf = new Float32Array(maxTau + 1);
-      cmndf[0] = 1;
-      let sum = 0;
-      for (let tau = 1; tau <= maxTau; tau++) {
-        let diff = 0;
-        for (let j = 0; j < half; j++) {
-          const d = signal[j] - signal[j + tau];
-          diff += d * d;
-        }
-        sum += diff;
-        cmndf[tau] = sum > 0 ? (diff * tau) / sum : 1;
-      }
-      let tauEst = -1;
-      for (let tau = minTau; tau <= maxTau; tau++) {
-        if (cmndf[tau] < 0.16) {
-          while (tau + 1 <= maxTau && cmndf[tau + 1] < cmndf[tau]) tau++;
-          tauEst = tau;
-          break;
+
+    function analyzeComb(spec, profile, hintFreq) {
+      if (spec.rms < profile.minRms) return null;
+      const { mag, snrDb, binHz, maxBin } = spec;
+      const minBin = Math.max(2, Math.floor(58 / binHz));
+      const maxPeakBin = Math.min(maxBin - 2, Math.ceil(2200 / binHz));
+
+      const peaks = [];
+      for (let k = minBin; k <= maxPeakBin; k++) {
+        if (snrDb[k] >= profile.peakMinSnrDb && mag[k] >= mag[k - 1] && mag[k] >= mag[k + 1]) {
+          peaks.push({ bin: k, freq: interpPeak(mag, k, binHz), snrDb: snrDb[k] });
         }
       }
-      if (tauEst === -1) {
-        let best = 0.23;
-        for (let tau = minTau; tau <= maxTau; tau++) {
-          if (cmndf[tau] < best) { best = cmndf[tau]; tauEst = tau; }
+      if (peaks.length === 0) return null;
+      peaks.sort((a, b) => b.snrDb - a.snrDb);
+      const top = peaks.slice(0, 14);
+
+      const candidates = [];
+      const addCand = (f) => {
+        if (f < 58 || f > 1100) return;
+        for (let i = 0; i < candidates.length; i++) {
+          if (Math.abs(f - candidates[i]) / candidates[i] < 0.012) return;
+        }
+        candidates.push(f);
+      };
+      if (hintFreq !== null) addCand(hintFreq);
+      for (const p of top) {
+        for (let h = 1; h <= 4; h++) addCand(p.freq / h);
+      }
+
+      const hWeights = [1.0, 0.92, 0.78, 0.62, 0.45, 0.30];
+      let bestFreq = 0, bestScore = -1, bestSnr = 0;
+
+      for (const f0 of candidates) {
+        let score = 0, matched = 0, oddMatched = 0, h1Snr = 0, maxSnr = 0;
+        let wFreqSum = 0, wSum = 0;
+
+        for (let h = 1; h <= hWeights.length; h++) {
+          const expF = f0 * h;
+          if (expF > 2500) break;
+          const cBin = Math.round(expF / binHz);
+          const tol = Math.max(2, Math.round((expF * 0.015) / binHz));
+          const s = Math.max(2, cBin - tol), e = Math.min(maxBin - 2, cBin + tol);
+          let lb = -1, lSnr = 0;
+          for (let b = s; b <= e; b++) {
+            if (snrDb[b] > lSnr && mag[b] >= mag[b - 1] && mag[b] >= mag[b + 1]) {
+              lSnr = snrDb[b]; lb = b;
+            }
+          }
+          if (lb !== -1 && lSnr >= profile.peakMinSnrDb * 0.65) {
+            score += Math.min(34, lSnr) * hWeights[h - 1];
+            matched++;
+            if (h % 2 === 1) oddMatched++;
+            if (h === 1) h1Snr = lSnr;
+            if (lSnr > maxSnr) maxSnr = lSnr;
+            if (h <= 3) {
+              const est = interpPeak(mag, lb, binHz) / h;
+              if (Math.abs(1200 * Math.log2(est / f0)) < 35) {
+                const w = lSnr * (h === 1 ? 1.0 : h === 2 ? 2.0 : 1.6);
+                wFreqSum += est * w; wSum += w;
+              }
+            }
+          }
+        }
+
+        if (h1Snr < profile.peakMinSnrDb * 0.55 && oddMatched === 0) score *= 0.2;
+        else if (h1Snr < 3 && oddMatched < 2) score *= 0.45;
+        if (f0 < 350 && matched < 2) score *= 0.35;
+        if (hintFreq !== null && Math.abs(1200 * Math.log2(f0 / hintFreq)) < 85) score *= 1.14;
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestFreq = wSum > 0 ? wFreqSum / wSum : f0;
+          bestSnr = maxSnr;
         }
       }
-      if (tauEst === -1) return null;
-      let refined = tauEst;
-      if (tauEst > 1 && tauEst < maxTau) {
-        const s0 = cmndf[tauEst - 1], s1 = cmndf[tauEst], s2 = cmndf[tauEst + 1];
-        const denom = 2 * (2 * s1 - s2 - s0);
-        if (Math.abs(denom) > 1e-12) {
-          const shift = (s2 - s0) / denom;
-          if (Math.abs(shift) < 1) refined = tauEst + shift;
-        }
+
+      if (bestScore < profile.minCombScore || bestFreq < 58 || bestFreq > 1100) return null;
+      return { frequency: bestFreq, clarity: Math.min(1, bestScore / 65), snrDb: bestSnr };
+    }
+
+    // One-Euro Adaptive Filter in Cents Space (steady when still, instant when turning peg)
+    class OneEuroPitchFilter {
+      constructor(minCutoff = 1.15, beta = 0.085, dCutoff = 1.0) {
+        this.minCutoff = minCutoff; this.beta = beta; this.dCutoff = dCutoff;
+        this.xPrev = null; this.dxPrev = 0;
       }
-      return { frequency: sr / refined, clarity: Math.max(0, Math.min(1, 1 - cmndf[tauEst])), rms };
+      alpha(cutoff, dt) {
+        const tau = 1 / (2 * Math.PI * cutoff);
+        return 1 / (1 + tau / dt);
+      }
+      push(freq, dt) {
+        const clampedDt = Math.max(0.008, Math.min(0.25, dt));
+        const x = 1200 * Math.log2(freq / 440);
+        if (this.xPrev === null) { this.xPrev = x; this.dxPrev = 0; return freq; }
+        const dx = (x - this.xPrev) / clampedDt;
+        const aD = this.alpha(this.dCutoff, clampedDt);
+        const dxHat = aD * dx + (1 - aD) * this.dxPrev;
+        const cutoff = this.minCutoff + this.beta * Math.abs(dxHat);
+        const aX = this.alpha(cutoff, clampedDt);
+        const xHat = aX * x + (1 - aX) * this.xPrev;
+        this.xPrev = xHat; this.dxPrev = dxHat;
+        return 440 * Math.pow(2, xHat / 1200);
+      }
+      reset(freq) {
+        this.xPrev = freq !== undefined ? 1200 * Math.log2(freq / 440) : null;
+        this.dxPrev = 0;
+      }
     }
 
     class AdaptivePitchTracker {
-      constructor(mode = 'studio') {
+      constructor(mode = 'balanced') {
         this.profile = PROFILES[mode];
+        this.euro = new OneEuroPitchFilter(1.15, 0.085, 1.0);
+        this.medHistory = [];
+        this.ambientBins = null;
+        this.calBins = null;
+        this.calCount = 0;
+        this.calibrating = false;
         this.noiseFloorRms = this.profile.minRms;
-        this.history = [];
-        this.smoothed = null;
-        this.lastConfirmed = null;
+        this.lockedFreq = null;
         this.pendingFreq = null;
         this.pendingStreak = 0;
         this.missStreak = 0;
-        this.calibrating = false;
-        this.calSamples = [];
       }
-      setMode(mode) {
-        this.profile = PROFILES[mode];
-        this.noiseFloorRms = Math.max(this.profile.minRms, Math.min(this.noiseFloorRms, 0.08));
-      }
-      startCalibration() { this.calibrating = true; this.calSamples = []; }
+      setMode(mode) { this.profile = PROFILES[mode]; }
+      startCalibration() { this.calibrating = true; this.calBins = null; this.calCount = 0; }
       finishCalibration() {
         this.calibrating = false;
-        if (this.calSamples.length > 0) {
-          const sorted = [...this.calSamples].sort((a, b) => a - b);
-          this.noiseFloorRms = Math.max(this.profile.minRms, sorted[Math.floor(sorted.length * 0.75)]);
-        }
-        this.calSamples = [];
+        if (this.calBins && this.calCount > 0) this.ambientBins = this.calBins;
+        this.calBins = null; this.calCount = 0;
         return this.noiseFloorRms;
       }
       reset() {
-        this.history = []; this.smoothed = null; this.lastConfirmed = null;
-        this.pendingFreq = null; this.pendingStreak = 0; this.missStreak = 0;
+        this.medHistory = []; this.euro.reset();
+        this.lockedFreq = null; this.pendingFreq = null;
+        this.pendingStreak = 0; this.missStreak = 0;
       }
-      smooth(freq) {
-        if (this.smoothed !== null && Math.abs(12 * Math.log2(freq / this.smoothed)) > 1.8) {
-          this.history = []; this.smoothed = freq;
-        }
-        this.history.push(freq);
-        if (this.history.length > 5) this.history.shift();
-        const sorted = [...this.history].sort((a, b) => a - b);
-        const median = sorted[Math.floor(sorted.length / 2)];
-        this.smoothed = this.smoothed === null ? median : 0.34 * median + 0.66 * this.smoothed;
-        return this.smoothed;
+      pushSmooth(freq, dt) {
+        this.medHistory.push(freq);
+        if (this.medHistory.length > 3) this.medHistory.shift();
+        const sorted = [...this.medHistory].sort((a, b) => a - b);
+        const med = sorted[Math.floor(sorted.length / 2)];
+        return this.euro.push(med, dt);
       }
-      process(rawSamples, sr) {
-        const filtered = applyGuitarBandpass(rawSamples, sr);
-        const rms = computeRms(filtered);
+      snapSmooth(freq) {
+        this.medHistory = [freq, freq];
+        this.euro.reset(freq);
+        return freq;
+      }
+      process(rawSamples, sr, dt) {
+        const spec = computeNormalizedSpectrum(rawSamples, sr, this.ambientBins, this.profile.floorWeight);
         if (this.calibrating) {
-          this.calSamples.push(rms);
-          return { frequency: null, clarity: 0, rms, noiseFloorRms: Math.max(this.profile.minRms, rms) };
-        }
-        const sustainFloor = this.lastConfirmed !== null ? this.profile.minRms * 0.65 : this.profile.minRms;
-        const rawPitch = detectPitchYIN(filtered, sr, sustainFloor);
-        const isTonal = rawPitch !== null && rawPitch.clarity >= this.profile.minClarity;
-        if (!isTonal) {
-          if (rms < this.noiseFloorRms) {
-            this.noiseFloorRms = Math.max(this.profile.minRms, this.noiseFloorRms * 0.88 + rms * 0.12);
-          } else if (rms < this.noiseFloorRms * 4) {
-            this.noiseFloorRms = this.noiseFloorRms * 0.96 + rms * 0.04;
-          }
-        }
-        const snrRatio = rms / Math.max(1e-6, this.noiseFloorRms);
-        if (!isTonal) {
-          this.pendingStreak = 0; this.pendingFreq = null; this.missStreak++;
-          if (this.missStreak > 6) { this.lastConfirmed = null; this.smoothed = null; this.history = []; }
-          return { frequency: null, clarity: rawPitch?.clarity ?? 0, rms, noiseFloorRms: this.noiseFloorRms };
-        }
-        const isSustain = this.lastConfirmed !== null && Math.abs(12 * Math.log2(rawPitch.frequency / this.lastConfirmed)) < 1.2;
-        const passes =
-          snrRatio >= this.profile.snrMultiplier ||
-          (isSustain && snrRatio >= this.profile.snrMultiplier * 0.6) ||
-          rawPitch.clarity >= this.profile.highClarityBypass;
-        if (!passes) {
-          this.pendingStreak = 0; this.pendingFreq = null; this.missStreak++;
-          return { frequency: null, clarity: rawPitch.clarity, rms, noiseFloorRms: this.noiseFloorRms };
-        }
-        if (!isSustain && this.profile.confirmFrames > 1) {
-          const strongClear = snrRatio >= this.profile.snrMultiplier * 2.5 && rawPitch.clarity >= 0.93;
-          if (!strongClear) {
-            if (this.pendingFreq !== null && Math.abs(1200 * Math.log2(rawPitch.frequency / this.pendingFreq)) < 45) {
-              this.pendingStreak++;
-            } else {
-              this.pendingFreq = rawPitch.frequency; this.pendingStreak = 1;
-            }
-            if (this.pendingStreak < this.profile.confirmFrames) {
-              return { frequency: null, clarity: rawPitch.clarity, rms, noiseFloorRms: this.noiseFloorRms };
+          if (!this.calBins || this.calBins.length !== spec.mag.length) {
+            this.calBins = new Float32Array(spec.mag);
+          } else {
+            for (let k = 0; k < spec.mag.length; k++) {
+              this.calBins[k] = Math.max(this.calBins[k] * 0.92 + spec.mag[k] * 0.08, spec.mag[k] * 0.85);
             }
           }
+          this.calCount++;
+          this.noiseFloorRms = Math.max(this.profile.minRms, this.noiseFloorRms * 0.7 + spec.rms * 0.3);
+          return { frequency: null, snrDb: 0, rms: spec.rms, noiseFloorRms: this.noiseFloorRms };
         }
-        this.missStreak = 0; this.pendingStreak = 0; this.pendingFreq = null;
-        const smoothed = this.smooth(rawPitch.frequency);
-        this.lastConfirmed = smoothed;
-        return { frequency: smoothed, clarity: rawPitch.clarity, rms, noiseFloorRms: this.noiseFloorRms };
+
+        const res = analyzeComb(spec, this.profile, this.lockedFreq);
+        if (!res) {
+          if (!this.ambientBins || this.ambientBins.length !== spec.mag.length) {
+            this.ambientBins = new Float32Array(spec.mag);
+          } else {
+            for (let k = 0; k < spec.mag.length; k++) {
+              const r = spec.mag[k] < this.ambientBins[k] ? 0.12 : 0.03;
+              this.ambientBins[k] = this.ambientBins[k] * (1 - r) + spec.mag[k] * r;
+            }
+          }
+          const rr = spec.rms < this.noiseFloorRms ? 0.15 : 0.04;
+          this.noiseFloorRms = Math.max(this.profile.minRms, this.noiseFloorRms * (1 - rr) + spec.rms * rr);
+          this.pendingFreq = null; this.pendingStreak = 0; this.missStreak++;
+          if (this.missStreak > 8) { this.lockedFreq = null; this.medHistory = []; this.euro.reset(); }
+          return { frequency: null, snrDb: 0, rms: spec.rms, noiseFloorRms: this.noiseFloorRms };
+        }
+
+        const isNearLocked = this.lockedFreq !== null && Math.abs(1200 * Math.log2(res.frequency / this.lockedFreq)) <= 85;
+        if (isNearLocked) {
+          this.missStreak = 0; this.pendingFreq = null; this.pendingStreak = 0;
+          const smoothed = this.pushSmooth(res.frequency, dt);
+          this.lockedFreq = smoothed;
+          return { frequency: smoothed, snrDb: res.snrDb, rms: spec.rms, noiseFloorRms: this.noiseFloorRms };
+        }
+
+        if (this.pendingFreq !== null && Math.abs(1200 * Math.log2(res.frequency / this.pendingFreq)) <= 50) {
+          this.pendingStreak++;
+          this.pendingFreq = 0.5 * this.pendingFreq + 0.5 * res.frequency;
+        } else {
+          this.pendingFreq = res.frequency;
+          this.pendingStreak = 1;
+        }
+
+        if (this.pendingStreak >= this.profile.confirmFrames) {
+          const snapped = this.snapSmooth(this.pendingFreq);
+          this.lockedFreq = snapped;
+          this.pendingFreq = null; this.pendingStreak = 0; this.missStreak = 0;
+          return { frequency: snapped, snrDb: res.snrDb, rms: spec.rms, noiseFloorRms: this.noiseFloorRms };
+        }
+
+        return { frequency: this.lockedFreq, snrDb: res.snrDb, rms: spec.rms, noiseFloorRms: this.noiseFloorRms };
       }
     }
 
-    // --- UI State ---
+    // --- UI State & 60fps Needle Animation ---
     let currentTuning = TUNINGS[0];
     let a4Hz = 440;
-    let sensitivity = 'studio';
+    let sensitivity = 'balanced';
     let lockedStringNum = null;
     let activeStringNum = null;
     let playingStringNum = null;
@@ -841,12 +984,15 @@
     let rafId = 0;
     let isListening = false;
     let lastValidAt = 0;
+    let lastAnalysisAt = 0;
+    let displayDeg = 0;
+    let targetDeg = 0;
     const tracker = new AdaptivePitchTracker(sensitivity);
 
     const midiToFreq = (m) => a4Hz * Math.pow(2, (m - 69) / 12);
     const centsBetween = (f, t) => 1200 * Math.log2(f / t);
-    const rmsToDb = (v) => Math.max(-64, Math.min(0, 20 * Math.log10(Math.max(1e-5, v))));
-    const dbToPct = (db) => Math.max(0, Math.min(100, ((db + 64) / 56) * 100));
+    const rmsToDb = (v) => Math.max(-72, Math.min(0, 20 * Math.log10(Math.max(1e-5, v))));
+    const dbToPct = (db) => Math.max(0, Math.min(100, ((db + 72) / 64) * 100));
 
     // Build SVG gauge ticks
     const CX = 150, CY = 150, R = 122, START = -64, END = 64;
@@ -887,19 +1033,19 @@
     }
     function hideBanner() { document.getElementById('banner').classList.remove('show'); }
 
-    function updateMeter(rms, floor, clarity) {
+    function updateMeter(rms, floor, snrDb) {
       const sDb = rmsToDb(rms), fDb = rmsToDb(floor);
       document.getElementById('inputDbLabel').textContent = `Input: ${sDb.toFixed(0)} dBFS`;
-      document.getElementById('floorDbLabel').textContent = `Noise floor: ${fDb.toFixed(0)} dBFS`;
+      document.getElementById('floorDbLabel').textContent = `Room floor: ${fDb.toFixed(0)} dBFS`;
       document.getElementById('meterFill').style.width = `${dbToPct(sDb)}%`;
       document.getElementById('meterFloor').style.left = `${dbToPct(fDb)}%`;
-      document.getElementById('clarityLabel').textContent = clarity > 0 ? `Clarity: ${Math.round(clarity * 100)}%` : 'Clarity: —';
+      document.getElementById('snrLabel').textContent = snrDb > 0 ? `Peak SNR: +${snrDb.toFixed(0)} dB` : 'Peak SNR: —';
     }
 
     function updateGauge({ note, octave, cents, freq, target, stringNum }) {
       const hasNote = Boolean(note && freq);
       const clamped = Math.max(-50, Math.min(50, cents || 0));
-      const deg = hasNote ? (clamped / 50) * END : 0;
+      targetDeg = hasNote ? (clamped / 50) * END : 0;
       const absC = Math.abs(cents || 0);
 
       let color = '#64748B', bg = '#1C2230', label = isListening ? 'PLUCK A STRING' : 'TAP START TUNER TO LISTEN';
@@ -917,7 +1063,6 @@
         }
       }
 
-      document.getElementById('needleAnchor').style.transform = `rotate(${deg}deg)`;
       const shaft = document.getElementById('needleShaft');
       shaft.style.background = color;
       shaft.style.opacity = hasNote ? '1' : '0.35';
@@ -1023,13 +1168,14 @@
         wakeLock = null;
       }
       tracker.reset();
+      targetDeg = 0; displayDeg = 0;
+      document.getElementById('needleAnchor').style.transform = 'rotate(0deg)';
       document.getElementById('micBtn').classList.remove('live');
       document.getElementById('micLabel').textContent = 'START TUNER';
       updateGauge({ note: null, octave: null, cents: 0, freq: null, target: null, stringNum: null });
     }
 
     async function startMic() {
-      // Must create/resume AudioContext synchronously inside user tap for iOS Safari!
       const ctx = ensureAudioContext();
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         showBanner('Microphone unavailable', 'Please open this page in Safari on your iPhone (or Chrome/Safari over HTTPS).', '#EF4444');
@@ -1061,34 +1207,47 @@
         const buf = new Float32Array(4096);
         tracker.reset();
         isListening = true;
+        lastAnalysisAt = 0;
         hideBanner();
         document.getElementById('micBtn').classList.add('live');
         document.getElementById('micLabel').textContent = 'LIVE';
 
-        const loop = () => {
+        const needleEl = document.getElementById('needleAnchor');
+        const loop = (now) => {
           if (!isListening) return;
-          analyser.getFloatTimeDomainData(buf);
-          const frame = tracker.process(buf, ctx.sampleRate);
-          updateMeter(frame.rms, frame.noiseFloorRms, frame.clarity);
 
-          const now = performance.now();
-          if (frame.frequency !== null) {
-            lastValidAt = now;
-            const prevActive = activeStringNum;
-            const mapped = mapFreq(frame.frequency);
-            updateGauge(mapped);
-            if (prevActive !== activeStringNum) renderStrings();
-          } else if (now - lastValidAt > 700) {
-            if (activeStringNum !== null) { activeStringNum = null; renderStrings(); }
-            updateGauge({ note: null, octave: null, cents: 0, freq: null, target: null, stringNum: null });
+          // Run FFT analysis at ~30 Hz (33ms hop) for snappy peg response & cool iPhone CPU.
+          if (lastAnalysisAt === 0 || now - lastAnalysisAt >= 30) {
+            const dt = lastAnalysisAt > 0 ? (now - lastAnalysisAt) / 1000 : 1 / 30;
+            lastAnalysisAt = now;
+            analyser.getFloatTimeDomainData(buf);
+            const frame = tracker.process(buf, ctx.sampleRate, dt);
+            updateMeter(frame.rms, frame.noiseFloorRms, frame.snrDb);
+
+            if (frame.frequency !== null) {
+              lastValidAt = now;
+              const prevActive = activeStringNum;
+              const mapped = mapFreq(frame.frequency);
+              updateGauge(mapped);
+              if (prevActive !== activeStringNum) renderStrings();
+            } else if (now - lastValidAt > 750) {
+              if (activeStringNum !== null) { activeStringNum = null; renderStrings(); }
+              updateGauge({ note: null, octave: null, cents: 0, freq: null, target: null, stringNum: null });
+            }
           }
+
+          // Smooth 60fps needle rendering (no CSS transition fighting JS updates).
+          displayDeg += (targetDeg - displayDeg) * 0.34;
+          if (Math.abs(targetDeg - displayDeg) < 0.05) displayDeg = targetDeg;
+          needleEl.style.transform = `rotate(${displayDeg.toFixed(2)}deg)`;
+
           rafId = requestAnimationFrame(loop);
         };
-        loop();
+        rafId = requestAnimationFrame(loop);
       } catch (err) {
         showBanner(
           'Microphone permission needed',
-          `${err?.message || 'Permission denied.'} In iPhone Safari, tap the aA / website settings icon in the address bar and allow Microphone access.`,
+          `${err?.message || 'Permission denied.'} In iPhone Safari, tap the website settings icon in the address bar and allow Microphone access.`,
           '#EF4444'
         );
       }
@@ -1107,14 +1266,14 @@
       const btn = document.getElementById('calibrateBtn');
       btn.disabled = true;
       btn.textContent = 'Sampling (1s)...';
-      showBanner('Calibrating room noise...', 'Stay quiet for 1 second so Fretline learns your background noise floor.', '#F59E0B');
+      showBanner('Calibrating room noise spectrum...', 'Stay quiet for 1 second so Fretline learns the background frequencies.', '#F59E0B');
       tracker.startCalibration();
       setTimeout(() => {
         const floor = tracker.finishCalibration();
         btn.disabled = false;
         btn.textContent = 'Calibrate Room (1s)';
-        showBanner('Room noise floor locked', `Background floor set to ${rmsToDb(floor).toFixed(0)} dBFS. Pluck a string!`, '#10B981');
-        setTimeout(() => hideBanner(), 2500);
+        showBanner('Room noise profile learned', `Per-frequency background noise mapped (${rmsToDb(floor).toFixed(0)} dBFS). Pluck a string!`, '#10B981');
+        setTimeout(() => hideBanner(), 2600);
       }, 1000);
     });
 
@@ -1221,7 +1380,7 @@
 
     renderSensitivity();
     renderStrings();
-    updateMeter(0.0006, tracker.noiseFloorRms, 0);
+    updateMeter(0.0002, tracker.noiseFloorRms, 0);
   </script>
 </body>
 </html>

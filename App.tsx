@@ -30,7 +30,7 @@ function TunerScreen() {
 
   const [tuning, setTuning] = useState<TuningPreset>(TUNING_PRESETS[0]);
   const [a4Hz, setA4Hz] = useState<number>(DEFAULT_A4_HZ);
-  const [sensitivity, setSensitivity] = useState<SensitivityMode>('studio');
+  const [sensitivity, setSensitivity] = useState<SensitivityMode>('balanced');
   const [lockedStringNumber, setLockedStringNumber] = useState<number | null>(null);
   const [tunedStrings, setTunedStrings] = useState<Record<number, boolean>>({});
   const [playingStringNumber, setPlayingStringNumber] = useState<number | null>(null);

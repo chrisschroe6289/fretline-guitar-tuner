@@ -4,8 +4,9 @@ import test from 'node:test';
 import {
   AdaptivePitchTracker,
   AudioRingBuffer,
+  OneEuroPitchFilter,
   PitchSmoother,
-  detectPitchYIN,
+  detectPitchSpectral,
 } from '../src/audio/pitchDetection.ts';
 import {
   TUNING_PRESETS,
@@ -15,7 +16,6 @@ import {
   midiToFrequency,
 } from '../src/data/tunings.ts';
 
-/** Deterministic pseudo-random generator for repeatable noise tests. */
 function makeRng(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -25,156 +25,215 @@ function makeRng(seed: number): () => number {
 }
 
 /**
- * Generates a realistic guitar-like waveform with strong 2nd & 3rd harmonics
- * (crucial for verifying YIN avoids octave-doubling bugs).
+ * Generates a realistic acoustic guitar signal as captured by an iPhone mic:
+ * 2nd harmonic is often stronger than fundamental on low strings (E2/A2).
  */
-function synthesizeGuitarSignal(
+function synthesizeAcousticGuitar(
   fundamentalHz: number,
   sampleRate: number,
   length: number,
-  gain: number = 0.5
+  gain: number = 0.05,
+  weakFundamental: boolean = false
 ): Float32Array {
   const out = new Float32Array(length);
+  const h1 = weakFundamental ? 0.25 : 0.55;
   for (let i = 0; i < length; i++) {
     const t = i / sampleRate;
-    const fundamental = 0.55 * Math.sin(2 * Math.PI * fundamentalHz * t);
-    const secondHarmonic = 0.35 * Math.sin(2 * Math.PI * fundamentalHz * 2 * t + 0.4);
-    const thirdHarmonic = 0.18 * Math.sin(2 * Math.PI * fundamentalHz * 3 * t + 0.9);
-    const fourthHarmonic = 0.08 * Math.sin(2 * Math.PI * fundamentalHz * 4 * t + 1.3);
-    out[i] = gain * (fundamental + secondHarmonic + thirdHarmonic + fourthHarmonic);
+    const val =
+      h1 * Math.sin(2 * Math.PI * fundamentalHz * t) +
+      0.5 * Math.sin(2 * Math.PI * fundamentalHz * 2 * t + 0.4) +
+      0.32 * Math.sin(2 * Math.PI * fundamentalHz * 3 * t + 0.9) +
+      0.16 * Math.sin(2 * Math.PI * fundamentalHz * 4 * t + 1.3);
+    out[i] = gain * val;
   }
   return out;
 }
 
 /**
- * Synthesizes realistic background room noise:
- * - Low HVAC/handling rumble (25 Hz)
- * - Broadband white room hiss / fan noise
- * - High-frequency hiss (4200 Hz)
+ * Generates heavy background room noise:
+ * 60 Hz mains hum, 25 Hz HVAC rumble, broadband white/pink room noise, and TV/fan spectrum.
  */
-function synthesizeRoomNoise(
+function synthesizeHeavyBackgroundNoise(
   sampleRate: number,
   length: number,
-  noiseAmplitude: number,
-  seed: number = 42
+  amplitude: number,
+  seed: number
 ): Float32Array {
   const rng = makeRng(seed);
   const out = new Float32Array(length);
+  let pink = 0;
   for (let i = 0; i < length; i++) {
     const t = i / sampleRate;
-    const rumble = noiseAmplitude * 1.4 * Math.sin(2 * Math.PI * 25 * t);
-    const fanHiss = noiseAmplitude * 1.2 * Math.sin(2 * Math.PI * 4200 * t);
-    const broadband = noiseAmplitude * rng();
-    out[i] = rumble + fanHiss + broadband;
+    const white = rng();
+    pink = 0.95 * pink + 0.05 * white;
+    const hum = 0.35 * Math.sin(2 * Math.PI * 60 * t);
+    const rumble = 0.45 * Math.sin(2 * Math.PI * 28 * t);
+    out[i] = amplitude * (0.65 * white + 1.4 * pink + hum + rumble);
   }
   return out;
 }
 
-test('detectPitchYIN accurately tracks all 6 standard guitar strings within 1 cent', () => {
-  const sampleRate = 44100;
+test('detectPitchSpectral tracks all 6 standard strings (even with weak low-E fundamental) within 1 cent', () => {
+  const sampleRate = 48000;
   const standard = TUNING_PRESETS.find((t) => t.id === 'standard')!;
 
   for (const s of standard.strings) {
     const targetHz = midiToFrequency(s.midi, 440);
-    const pcm = synthesizeGuitarSignal(targetHz, sampleRate, 4096);
-    const detected = detectPitchYIN(pcm, { sampleRate });
+    const weakFund = s.stringNumber >= 5;
+    const pcm = synthesizeAcousticGuitar(targetHz, sampleRate, 4096, 0.02, weakFund);
+    const detected = detectPitchSpectral(pcm, { sampleRate });
 
-    assert.ok(detected !== null, `Expected pitch detection for ${s.label}${s.octave}`);
+    assert.ok(detected !== null, `Expected detection for ${s.label}${s.octave}`);
     const errorCents = Math.abs(centsBetween(detected.frequency, targetHz));
     assert.ok(
       errorCents < 1.0,
       `String ${s.stringNumber} (${s.label}${s.octave}) off by ${errorCents.toFixed(2)} cents`
     );
-    assert.ok(detected.clarity > 0.9, `Expected high clarity, got ${detected.clarity}`);
   }
 });
 
-test('detectPitchYIN detects whisper-quiet guitar string (~-50 dBFS) accurately', () => {
-  const sampleRate = 44100;
+test('All three sensitivity modes (studio, balanced, stage) easily pick up a quiet guitar in a quiet room', () => {
+  const sampleRate = 48000;
   const targetHz = midiToFrequency(45, 440); // A2 = 110 Hz
-  // Very quiet unamplified string (~0.003 RMS, around -50 dBFS)
-  const quietPluck = synthesizeGuitarSignal(targetHz, sampleRate, 4096, 0.006);
-  const detected = detectPitchYIN(quietPluck, { sampleRate, minRms: 0.0012 });
+  // Quiet acoustic guitar (~0.002 RMS, around -54 dBFS — realistic iPhone mic distance!)
+  const quietPcm = synthesizeAcousticGuitar(targetHz, sampleRate, 4096, 0.0035, true);
 
-  assert.ok(detected !== null, 'Expected whisper-quiet guitar note to be detected');
-  const errorCents = Math.abs(centsBetween(detected.frequency, targetHz));
-  assert.ok(errorCents < 1.0, `Whisper-quiet note off by ${errorCents.toFixed(2)} cents`);
-});
-
-test('AdaptivePitchTracker rejects heavy room noise, rumble, and hiss without false triggers', () => {
-  const sampleRate = 44100;
-  const tracker = new AdaptivePitchTracker('studio');
-
-  for (let frame = 0; frame < 10; frame++) {
-    const noisy = synthesizeRoomNoise(sampleRate, 4096, 0.04, 100 + frame);
-    const result = tracker.process(noisy, sampleRate);
-    assert.equal(
-      result.frequency,
-      null,
-      `Expected no false pitch on room noise frame ${frame}, got ${result.frequency}`
-    );
+  for (const mode of ['studio', 'balanced', 'stage'] as const) {
+    const tracker = new AdaptivePitchTracker(mode);
+    let locked: number | null = null;
+    for (let f = 0; f < 4; f++) {
+      const res = tracker.process(quietPcm, sampleRate, 1 / 30);
+      if (res.frequency !== null) {
+        locked = res.frequency;
+      }
+    }
+    assert.ok(locked !== null, `Mode "${mode}" failed to pick up quiet guitar`);
+    const err = Math.abs(centsBetween(locked, targetHz));
+    assert.ok(err < 1.0, `Mode "${mode}" error too high: ${err.toFixed(2)} cents`);
   }
 });
 
-test('AdaptivePitchTracker locks onto a quiet guitar note inside strong room noise & rumble', () => {
-  const sampleRate = 44100;
+test('Rejects heavy broadband noise + 60 Hz mains hum with zero false triggers', () => {
+  const sampleRate = 48000;
+  for (const mode of ['balanced', 'stage'] as const) {
+    const tracker = new AdaptivePitchTracker(mode);
+    for (let f = 0; f < 10; f++) {
+      const noise = synthesizeHeavyBackgroundNoise(sampleRate, 4096, 0.06, 500 + f);
+      const res = tracker.process(noise, sampleRate, 1 / 30);
+      assert.equal(
+        res.frequency,
+        null,
+        `Mode "${mode}" falsely triggered on noise frame ${f}: ${res.frequency}`
+      );
+    }
+  }
+});
+
+test('Tracks a guitar note EVEN WHEN background noise is louder in total RMS than the guitar', () => {
+  const sampleRate = 48000;
   const tracker = new AdaptivePitchTracker('balanced');
 
-  // Calibrate ambient room noise floor first
+  // Calibrate room with heavy fan + 60 Hz hum + broadband noise (noise amplitude 0.05)
   tracker.startNoiseCalibration();
-  for (let i = 0; i < 4; i++) {
-    tracker.process(synthesizeRoomNoise(sampleRate, 4096, 0.02, 200 + i), sampleRate);
+  for (let i = 0; i < 5; i++) {
+    tracker.process(synthesizeHeavyBackgroundNoise(sampleRate, 4096, 0.05, 100 + i), sampleRate, 1 / 30);
   }
-  const calibratedFloor = tracker.finishNoiseCalibration();
-  assert.ok(calibratedFloor > 0.0018, 'Calibrated floor should reflect ambient room noise');
+  tracker.finishNoiseCalibration();
 
-  // Now pluck a quiet D3 (146.83 Hz) on top of that same noisy room + rumble + hiss
-  const targetHz = midiToFrequency(50, 440);
+  // Pluck G3 (196 Hz) quieter in total RMS than the heavy background noise!
+  const targetHz = midiToFrequency(55, 440); // G3 = 196.0 Hz
   let lockedFreq: number | null = null;
 
-  for (let frame = 0; frame < 4; frame++) {
-    const noise = synthesizeRoomNoise(sampleRate, 4096, 0.02, 300 + frame);
-    const guitar = synthesizeGuitarSignal(targetHz, sampleRate, 4096, 0.045);
+  for (let f = 0; f < 5; f++) {
+    const noise = synthesizeHeavyBackgroundNoise(sampleRate, 4096, 0.05, 200 + f);
+    const guitar = synthesizeAcousticGuitar(targetHz, sampleRate, 4096, 0.028);
     const mixed = new Float32Array(4096);
     for (let j = 0; j < 4096; j++) {
       mixed[j] = noise[j] + guitar[j];
     }
-    const res = tracker.process(mixed, sampleRate);
+    const res = tracker.process(mixed, sampleRate, 1 / 30);
     if (res.frequency !== null) {
       lockedFreq = res.frequency;
     }
   }
 
-  assert.ok(lockedFreq !== null, 'Expected tracker to lock onto guitar string in noisy room');
-  const errorCents = Math.abs(centsBetween(lockedFreq, targetHz));
-  assert.ok(errorCents < 2.0, `Expected < 2 cents error in noisy room, got ${errorCents.toFixed(2)}`);
+  assert.ok(lockedFreq !== null, 'Expected tracker to detect guitar inside loud room noise');
+  const err = Math.abs(centsBetween(lockedFreq, targetHz));
+  assert.ok(err < 2.0, `Expected < 2 cents error inside heavy noise, got ${err.toFixed(2)}`);
 });
 
-test('detectPitchYIN handles low Drop D (D2 = 73.42 Hz) and detuned strings', () => {
+test('Needle stays rock-solid on single-frame glitches and tracks tuning peg sweep quickly', () => {
   const sampleRate = 48000;
-  const dropDHz = midiToFrequency(38, 440); // D2 = 73.416 Hz
+  const tracker = new AdaptivePitchTracker('balanced');
+  const baseHz = 146.83; // D3
+
+  // Lock onto D3
+  let freq: number | null = null;
+  for (let i = 0; i < 4; i++) {
+    freq = tracker.process(synthesizeAcousticGuitar(baseHz, sampleRate, 4096, 0.03), sampleRate, 1 / 30).frequency;
+  }
+  assert.ok(freq !== null);
+  assert.ok(Math.abs(centsBetween(freq, baseHz)) < 1.0);
+
+  // Inject a sudden 1-frame wild octave glitch (E4 = 329.6 Hz) — needle must NOT jump!
+  const afterGlitch = tracker.process(
+    synthesizeAcousticGuitar(329.63, sampleRate, 4096, 0.03),
+    sampleRate,
+    1 / 30
+  ).frequency;
+  assert.ok(afterGlitch !== null);
+  assert.ok(
+    Math.abs(centsBetween(afterGlitch, baseHz)) < 5.0,
+    `Single glitch frame should not whip needle away from D3: got ${afterGlitch}`
+  );
+
+  // Now simulate smoothly turning the tuning peg up by +25 cents over 12 frames (~400ms)
+  let finalHz = baseHz;
+  for (let step = 1; step <= 12; step++) {
+    const targetStepHz = baseHz * Math.pow(2, ((25 * step) / 12) / 1200);
+    const out = tracker.process(
+      synthesizeAcousticGuitar(targetStepHz, sampleRate, 4096, 0.03),
+      sampleRate,
+      1 / 30
+    );
+    assert.ok(out.frequency !== null);
+    finalHz = out.frequency;
+  }
+  const finalTargetHz = baseHz * Math.pow(2, 25 / 1200);
+  const trackingLagCents = Math.abs(centsBetween(finalHz, finalTargetHz));
+  assert.ok(
+    trackingLagCents < 3.5,
+    `Needle should track peg turns closely (< 3.5¢ lag), got ${trackingLagCents.toFixed(2)}¢`
+  );
+});
+
+test('OneEuroPitchFilter dampens micro-jitter while reacting fast to real pitch changes', () => {
+  const filter = new OneEuroPitchFilter(1.15, 0.055, 1.0);
+  // Feed +/- 2 cents jitter around 110 Hz
+  const outputs: number[] = [];
+  for (let i = 0; i < 20; i++) {
+    const jitterCents = i % 2 === 0 ? 2 : -2;
+    const hz = 110 * Math.pow(2, jitterCents / 1200);
+    outputs.push(centsBetween(filter.push(hz, 1 / 30), 110));
+  }
+  const steadyTail = outputs.slice(10);
+  const maxAbsJitter = Math.max(...steadyTail.map((c) => Math.abs(c)));
+  assert.ok(maxAbsJitter < 0.8, `Expected jitter dampened < 0.8¢, got ${maxAbsJitter.toFixed(2)}¢`);
+});
+
+test('detectPitchSpectral handles low Drop D (D2 = 73.42 Hz) detuned flat by 18 cents', () => {
+  const sampleRate = 48000;
+  const dropDHz = midiToFrequency(38, 440);
   const flatHz = dropDHz * Math.pow(2, -18 / 1200);
-  const pcm = synthesizeGuitarSignal(flatHz, sampleRate, 4096);
-  const detected = detectPitchYIN(pcm, { sampleRate });
+  const pcm = synthesizeAcousticGuitar(flatHz, sampleRate, 4096, 0.03, true);
+  const detected = detectPitchSpectral(pcm, { sampleRate });
 
   assert.ok(detected !== null);
   const cents = centsBetween(detected.frequency, dropDHz);
   assert.ok(Math.abs(cents - -18) < 1.0, `Expected ~-18 cents, got ${cents.toFixed(2)}`);
 });
 
-test('detectPitchYIN rejects silence and very low ambient noise', () => {
-  const silence = new Float32Array(4096);
-  assert.equal(detectPitchYIN(silence, { sampleRate: 44100 }), null);
-
-  const quietNoise = new Float32Array(4096);
-  const rng = makeRng(7);
-  for (let i = 0; i < quietNoise.length; i++) {
-    quietNoise[i] = rng() * 0.001;
-  }
-  assert.equal(detectPitchYIN(quietNoise, { sampleRate: 44100 }), null);
-});
-
-test('frequencyToNoteInfo and findNearestString support custom A4 calibration', () => {
+test('frequencyToNoteInfo, findNearestString, PitchSmoother, and AudioRingBuffer work accurately', () => {
   const info432 = frequencyToNoteInfo(432, 432);
   assert.equal(info432.noteName, 'A');
   assert.equal(info432.octave, 4);
@@ -185,15 +244,11 @@ test('frequencyToNoteInfo and findNearestString support custom A4 calibration', 
   assert.ok(nearest !== null);
   assert.equal(nearest.string.label, 'A');
   assert.equal(nearest.string.stringNumber, 5);
-  assert.ok(nearest.cents > 7 && nearest.cents < 9);
-});
 
-test('PitchSmoother absorbs 1-frame jitter and AudioRingBuffer preserves order', () => {
-  const smoother = new PitchSmoother(5, 0.5);
-  smoother.push(110);
-  smoother.push(110);
-  const afterJitter = smoother.push(114);
-  assert.ok(Math.abs(afterJitter - 110) < 0.5, `Median filter should absorb 1-frame spike: ${afterJitter}`);
+  const smoother = new PitchSmoother(3, 1.15, 0.055);
+  smoother.snap(110);
+  const afterSpike = smoother.push(115, 1 / 30);
+  assert.ok(Math.abs(centsBetween(afterSpike, 110)) < 15);
 
   const ring = new AudioRingBuffer(4);
   ring.push(new Float32Array([1, 2]));

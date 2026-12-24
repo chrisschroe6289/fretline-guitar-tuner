@@ -60,6 +60,7 @@ export function usePitchDetector(
   const ringBufferRef = useRef(new AudioRingBuffer(ANALYSIS_WINDOW));
   const trackerRef = useRef(new AdaptivePitchTracker(sensitivity));
   const lastValidPitchTimeRef = useRef<number>(0);
+  const lastFrameTimeRef = useRef<number>(0);
   const wantListeningRef = useRef<boolean>(autoStart);
   const isStartingRef = useRef<boolean>(false);
   const calibrationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -80,9 +81,15 @@ export function usePitchDetector(
       return;
     }
 
-    const windowSamples = ring.snapshot();
-    const frame = trackerRef.current.process(windowSamples, sampleRate);
     const now = Date.now();
+    const dtSeconds =
+      lastFrameTimeRef.current > 0
+        ? Math.max(0.01, Math.min(0.2, (now - lastFrameTimeRef.current) / 1000))
+        : HOP_SIZE / sampleRate;
+    lastFrameTimeRef.current = now;
+
+    const windowSamples = ring.snapshot();
+    const frame = trackerRef.current.process(windowSamples, sampleRate, dtSeconds);
 
     setRms(frame.rms);
     setNoiseFloorRms(frame.noiseFloorRms);

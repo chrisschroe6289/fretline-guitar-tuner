@@ -69,9 +69,9 @@ export const TunerGauge: React.FC<TunerGaugeProps> = ({
     const targetDeg = hasNote ? (clampedCents / 50) * END_ANGLE : 0;
     Animated.spring(animatedAngle, {
       toValue: targetDeg,
-      damping: 18,
-      stiffness: 170,
-      mass: 0.75,
+      damping: 26,
+      stiffness: 260,
+      mass: 0.55,
       useNativeDriver: true,
     }).start();
   }, [animatedAngle, clampedCents, hasNote]);
