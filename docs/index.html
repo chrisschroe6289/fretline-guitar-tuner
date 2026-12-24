@@ -149,7 +149,6 @@
       justify-content: center;
     }
 
-    /* Driven directly at 60fps by One-Euro + rAF interpolation for silky zero-stutter tracking */
     .needle-anchor {
       position: absolute;
       left: 148px;
@@ -506,7 +505,7 @@
     <header class="topbar">
       <div>
         <div class="brand">FRETLINE</div>
-        <div class="subtitle">SPECTRAL HARMONIC TUNER v2</div>
+        <div class="subtitle">MPM DENOISED TUNER v3</div>
       </div>
       <button id="micBtn" class="mic-btn" type="button">
         <span class="mic-dot"></span>
@@ -567,8 +566,8 @@
           <div id="meterFloor" class="meter-floor"></div>
         </div>
         <div class="meter-sub">
-          <span>FFT harmonic comb + One-Euro filter</span>
-          <span id="snrLabel" class="tabular">Peak SNR: —</span>
+          <span>Wiener FFT MPM + One-Euro filter</span>
+          <span id="clarityLabel" class="tabular">Clarity: —</span>
         </div>
       </div>
     </section>
@@ -626,22 +625,25 @@
     const PROFILES = {
       studio: {
         label: 'Ultra Sensitive',
-        description: 'Maximum sensitivity (~−70 dBFS) for quiet acoustic or unamplified electric guitars.',
-        minRms: 0.0003, peakMinSnrDb: 6.5, minCombScore: 14, floorWeight: 1.0, confirmFrames: 2,
+        description: 'Maximum sensitivity (~−68 dBFS) for soft acoustic or unamplified electric guitars.',
+        minBandRms: 0.00035, medianSubtractFactor: 1.55, calSubtractFactor: 1.0,
+        minClarity: 0.62, minTonality: 0.30, confirmFrames: 2,
       },
       balanced: {
         label: 'Balanced',
-        description: 'High sensitivity with spectral background-noise rejection (recommended).',
-        minRms: 0.0005, peakMinSnrDb: 8.5, minCombScore: 20, floorWeight: 1.25, confirmFrames: 2,
+        description: 'High sensitivity with 3-band spectral noise subtraction for everyday rooms (recommended).',
+        minBandRms: 0.0005, medianSubtractFactor: 2.1, calSubtractFactor: 1.35,
+        minClarity: 0.64, minTonality: 0.30, confirmFrames: 2,
       },
       stage: {
         label: 'Noisy Room',
-        description: 'Filters out TV, fans, AC, and chatter while staying sensitive to guitar harmonics.',
-        minRms: 0.0008, peakMinSnrDb: 11.0, minCombScore: 28, floorWeight: 1.6, confirmFrames: 3,
+        description: 'Strong spectral denoising for TV, fans, AC, and chatter while still hearing guitar.',
+        minBandRms: 0.00075, medianSubtractFactor: 3.4, calSubtractFactor: 1.85,
+        minClarity: 0.72, minTonality: 0.38, confirmFrames: 3,
       },
     };
 
-    // --- Cached Radix-2 FFT + Hann Window ---
+    // --- Cached Radix-2 FFT + Hann Window & Exact Autocorrelation ---
     const fftCache = new Map();
     const hannCache = new Map();
 
@@ -656,30 +658,22 @@
         bitRev[i] = rev;
       }
       const half = size >> 1;
-      const cosTable = new Float32Array(half);
-      const sinTable = new Float32Array(half);
+      const cosFwd = new Float32Array(half), sinFwd = new Float32Array(half);
+      const cosInv = new Float32Array(half), sinInv = new Float32Array(half);
       for (let i = 0; i < half; i++) {
         const a = (-2 * Math.PI * i) / size;
-        cosTable[i] = Math.cos(a);
-        sinTable[i] = Math.sin(a);
+        const c = Math.cos(a), s = Math.sin(a);
+        cosFwd[i] = c; sinFwd[i] = s; cosInv[i] = c; sinInv[i] = -s;
       }
-      plan = { size, bitRev, cosTable, sinTable };
+      plan = { size, bitRev, cosFwd, sinFwd, cosInv, sinInv };
       fftCache.set(size, plan);
       return plan;
     }
 
-    function getHann(len) {
-      let w = hannCache.get(len);
-      if (w) return w;
-      w = new Float32Array(len);
-      const d = Math.max(1, len - 1);
-      for (let i = 0; i < len; i++) w[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / d));
-      hannCache.set(len, w);
-      return w;
-    }
-
-    function fftInPlace(re, im, plan) {
-      const { size, bitRev, cosTable, sinTable } = plan;
+    function fftInPlace(re, im, plan, inverse = false) {
+      const { size, bitRev } = plan;
+      const cosT = inverse ? plan.cosInv : plan.cosFwd;
+      const sinT = inverse ? plan.sinInv : plan.sinFwd;
       for (let i = 0; i < size; i++) {
         const j = bitRev[i];
         if (j > i) {
@@ -688,13 +682,12 @@
         }
       }
       for (let step = 2; step <= size; step <<= 1) {
-        const halfStep = step >> 1;
-        const tableStep = size / step;
+        const halfStep = step >> 1, tableStep = size / step;
         for (let i = 0; i < size; i += step) {
           let tw = 0;
           for (let j = 0; j < halfStep; j++) {
             const k = i + j, l = k + halfStep;
-            const wr = cosTable[tw], wi = sinTable[tw];
+            const wr = cosT[tw], wi = sinT[tw];
             const tr = wr * re[l] - wi * im[l];
             const ti = wr * im[l] + wi * re[l];
             re[l] = re[k] - tr; im[l] = im[k] - ti;
@@ -703,148 +696,181 @@
           }
         }
       }
+      if (inverse) {
+        const invN = 1 / size;
+        for (let i = 0; i < size; i++) { re[i] *= invN; im[i] *= invN; }
+      }
     }
 
-    function computeNormalizedSpectrum(samples, sr, ambientBinFloor, floorWeight) {
+    function getHannData(length) {
+      let d = hannCache.get(length);
+      if (d) return d;
+      const win = new Float32Array(length);
+      const denom = Math.max(1, length - 1);
+      for (let i = 0; i < length; i++) win[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / denom));
+
+      let fftSize = 1;
+      while (fftSize < length * 2) fftSize <<= 1;
+      const re = new Float32Array(fftSize), im = new Float32Array(fftSize);
+      re.set(win);
+      const plan = getFftPlan(fftSize);
+      fftInPlace(re, im, plan, false);
+      for (let k = 0; k < fftSize; k++) { re[k] = re[k] * re[k] + im[k] * im[k]; im[k] = 0; }
+      fftInPlace(re, im, plan, true);
+      const r0 = Math.max(1e-12, re[0]);
+      const autoNorm = new Float32Array(length);
+      for (let tau = 0; tau < length; tau++) autoNorm[tau] = Math.max(0.08, re[tau] / r0);
+
+      d = { win, autoNorm };
+      hannCache.set(length, d);
+      return d;
+    }
+
+    function medianOf(arr) {
+      if (arr.length === 0) return 0;
+      arr.sort((a, b) => a - b);
+      return arr[Math.floor(arr.length * 0.5)];
+    }
+
+    function computeGuitarBandPower(samples, sr) {
       const n = samples.length;
-      const fftSize = 16384; // 4x zero-padded 4096-sample Hann FFT (~2.9 Hz/bin at 48kHz)
+      let fftSize = 1;
+      while (fftSize < n * 2) fftSize <<= 1;
+
       let mean = 0;
       for (let i = 0; i < n; i++) mean += samples[i];
       mean /= n;
 
-      const win = getHann(n);
-      const re = new Float32Array(fftSize);
-      const im = new Float32Array(fftSize);
-      let energy = 0;
-      for (let i = 0; i < n; i++) {
-        const v = samples[i] - mean;
-        energy += v * v;
-        re[i] = v * win[i];
-      }
-      const rms = Math.sqrt(energy / n);
-      fftInPlace(re, im, getFftPlan(fftSize));
+      const { win } = getHannData(n);
+      const re = new Float32Array(fftSize), im = new Float32Array(fftSize);
+      for (let i = 0; i < n; i++) re[i] = (samples[i] - mean) * win[i];
 
+      fftInPlace(re, im, getFftPlan(fftSize), false);
+
+      const half = fftSize >> 1;
       const binHz = sr / fftSize;
-      const maxBin = Math.min(fftSize >> 1, Math.ceil(2600 / binHz) + 24);
-      const mag = new Float32Array(maxBin + 1);
-      const norm = 2 / n;
-      for (let k = 0; k <= maxBin; k++) mag[k] = Math.hypot(re[k], im[k]) * norm;
+      const power = new Float32Array(half + 1);
 
-      const prefix = new Float64Array(maxBin + 2);
-      for (let k = 0; k <= maxBin; k++) prefix[k + 1] = prefix[k] + mag[k];
+      const lowCutStart = 63, lowCutEnd = 69, highCutStart = 1250, highCutEnd = 1380;
+      const bandStartBin = Math.max(2, Math.ceil(lowCutStart / binHz));
+      const bandEndBin = Math.min(half - 1, Math.ceil(highCutEnd / binHz));
 
-      const innerGuard = Math.max(3, Math.round(18 / binHz));
-      const outerSpan = Math.max(innerGuard + 6, Math.round(75 / binHz));
-      const snrDb = new Float32Array(maxBin + 1);
-      const absFloor = 1e-6;
-
-      for (let k = 2; k < maxBin; k++) {
-        const ls = Math.max(1, k - outerSpan), le = Math.max(ls, k - innerGuard);
-        const rs = Math.min(maxBin, k + innerGuard + 1), reIdx = Math.min(maxBin + 1, k + outerSpan + 1);
-        const cnt = (le - ls) + (reIdx - rs);
-        const localMean = cnt > 0 ? ((prefix[le] - prefix[ls]) + (prefix[reIdx] - prefix[rs])) / cnt : absFloor;
-        const learned = ambientBinFloor && k < ambientBinFloor.length ? ambientBinFloor[k] * floorWeight : 0;
-        const effFloor = Math.max(localMean, learned, absFloor);
-        const ratio = mag[k] / effFloor;
-        snrDb[k] = ratio > 1 ? 20 * Math.log10(ratio) : 0;
+      // Strip falling Hann skirt of sub-65 Hz 50/60 Hz mains hum
+      const skirtLimit = Math.min(bandEndBin, Math.ceil(84 / binHz));
+      const rawLow = new Float32Array(skirtLimit + 2);
+      for (let k = Math.max(1, bandStartBin - 2); k <= skirtLimit + 1; k++) {
+        rawLow[k] = re[k] * re[k] + im[k] * im[k];
       }
-      return { mag, snrDb, binHz, maxBin, rms };
-    }
-
-    function interpPeak(mag, bin, binHz) {
-      if (bin <= 1 || bin >= mag.length - 1) return bin * binHz;
-      const m0 = Math.log(Math.max(1e-12, mag[bin - 1]));
-      const m1 = Math.log(Math.max(1e-12, mag[bin]));
-      const m2 = Math.log(Math.max(1e-12, mag[bin + 1]));
-      const denom = m0 - 2 * m1 + m2;
-      if (Math.abs(denom) < 1e-12) return bin * binHz;
-      const delta = Math.max(-0.5, Math.min(0.5, 0.5 * ((m0 - m2) / denom)));
-      return (bin + delta) * binHz;
-    }
-
-    function analyzeComb(spec, profile, hintFreq) {
-      if (spec.rms < profile.minRms) return null;
-      const { mag, snrDb, binHz, maxBin } = spec;
-      const minBin = Math.max(2, Math.floor(58 / binHz));
-      const maxPeakBin = Math.min(maxBin - 2, Math.ceil(2200 / binHz));
-
-      const peaks = [];
-      for (let k = minBin; k <= maxPeakBin; k++) {
-        if (snrDb[k] >= profile.peakMinSnrDb && mag[k] >= mag[k - 1] && mag[k] >= mag[k + 1]) {
-          peaks.push({ bin: k, freq: interpPeak(mag, k, binHz), snrDb: snrDb[k] });
-        }
+      let skirtEnd = bandStartBin - 1;
+      for (let k = bandStartBin; k <= skirtLimit; k++) {
+        if (rawLow[k] <= rawLow[k - 1] * 1.02) skirtEnd = k;
+        else break;
       }
-      if (peaks.length === 0) return null;
-      peaks.sort((a, b) => b.snrDb - a.snrDb);
-      const top = peaks.slice(0, 14);
 
-      const candidates = [];
-      const addCand = (f) => {
-        if (f < 58 || f > 1100) return;
-        for (let i = 0; i < candidates.length; i++) {
-          if (Math.abs(f - candidates[i]) / candidates[i] < 0.012) return;
-        }
-        candidates.push(f);
+      let bandSum = 0;
+      const lowV = [], midV = [], highV = [];
+      for (let k = bandStartBin; k <= bandEndBin; k++) {
+        if (k <= skirtEnd) { power[k] = 0; continue; }
+        const f = k * binHz;
+        let w = 1;
+        if (f < lowCutEnd) w = 0.5 * (1 - Math.cos(Math.PI * Math.max(0, (f - lowCutStart) / (lowCutEnd - lowCutStart))));
+        else if (f > highCutStart) w = 0.5 * (1 + Math.cos(Math.PI * Math.min(1, (f - highCutStart) / (highCutEnd - highCutStart))));
+        const p = (re[k] * re[k] + im[k] * im[k]) * w * w;
+        power[k] = p;
+        bandSum += p;
+        if (f >= lowCutEnd && f < 220) lowV.push(p);
+        else if (f >= 220 && f < 550) midV.push(p);
+        else if (f >= 550 && f <= highCutStart) highV.push(p);
+      }
+
+      const bandRms = Math.sqrt(((2 * bandSum) / (fftSize * n)) * (8 / 3));
+      return {
+        power, fftSize, binHz, bandStartBin, bandEndBin, bandRms,
+        lowMed: medianOf(lowV), midMed: medianOf(midV), highMed: medianOf(highV),
       };
-      if (hintFreq !== null) addCand(hintFreq);
-      for (const p of top) {
-        for (let h = 1; h <= 4; h++) addCand(p.freq / h);
-      }
-
-      const hWeights = [1.0, 0.92, 0.78, 0.62, 0.45, 0.30];
-      let bestFreq = 0, bestScore = -1, bestSnr = 0;
-
-      for (const f0 of candidates) {
-        let score = 0, matched = 0, oddMatched = 0, h1Snr = 0, maxSnr = 0;
-        let wFreqSum = 0, wSum = 0;
-
-        for (let h = 1; h <= hWeights.length; h++) {
-          const expF = f0 * h;
-          if (expF > 2500) break;
-          const cBin = Math.round(expF / binHz);
-          const tol = Math.max(2, Math.round((expF * 0.015) / binHz));
-          const s = Math.max(2, cBin - tol), e = Math.min(maxBin - 2, cBin + tol);
-          let lb = -1, lSnr = 0;
-          for (let b = s; b <= e; b++) {
-            if (snrDb[b] > lSnr && mag[b] >= mag[b - 1] && mag[b] >= mag[b + 1]) {
-              lSnr = snrDb[b]; lb = b;
-            }
-          }
-          if (lb !== -1 && lSnr >= profile.peakMinSnrDb * 0.65) {
-            score += Math.min(34, lSnr) * hWeights[h - 1];
-            matched++;
-            if (h % 2 === 1) oddMatched++;
-            if (h === 1) h1Snr = lSnr;
-            if (lSnr > maxSnr) maxSnr = lSnr;
-            if (h <= 3) {
-              const est = interpPeak(mag, lb, binHz) / h;
-              if (Math.abs(1200 * Math.log2(est / f0)) < 35) {
-                const w = lSnr * (h === 1 ? 1.0 : h === 2 ? 2.0 : 1.6);
-                wFreqSum += est * w; wSum += w;
-              }
-            }
-          }
-        }
-
-        if (h1Snr < profile.peakMinSnrDb * 0.55 && oddMatched === 0) score *= 0.2;
-        else if (h1Snr < 3 && oddMatched < 2) score *= 0.45;
-        if (f0 < 350 && matched < 2) score *= 0.35;
-        if (hintFreq !== null && Math.abs(1200 * Math.log2(f0 / hintFreq)) < 85) score *= 1.14;
-
-        if (score > bestScore) {
-          bestScore = score;
-          bestFreq = wSum > 0 ? wFreqSum / wSum : f0;
-          bestSnr = maxSnr;
-        }
-      }
-
-      if (bestScore < profile.minCombScore || bestFreq < 58 || bestFreq > 1100) return null;
-      return { frequency: bestFreq, clarity: Math.min(1, bestScore / 65), snrDb: bestSnr };
     }
 
-    // One-Euro Adaptive Filter in Cents Space (steady when still, instant when turning peg)
+    function detectMPMFromSpec(spec, n, sr, profile, calFloor) {
+      if (spec.bandRms < profile.minBandRms) return null;
+      const { power, fftSize, binHz, bandStartBin, bandEndBin, lowMed, midMed, highMed } = spec;
+      const re = new Float32Array(fftSize), im = new Float32Array(fftSize);
+      let rawSum = 0, cleanSum = 0;
+
+      for (let k = bandStartBin; k <= bandEndBin; k++) {
+        const p = power[k];
+        rawSum += p;
+        const f = k * binHz;
+        const subMed = f < 220 ? lowMed : f < 550 ? midMed : highMed;
+        const calN = calFloor && k < calFloor.length ? calFloor[k] * profile.calSubtractFactor : 0;
+        const floor = Math.max(subMed * profile.medianSubtractFactor, calN);
+        const clean = p > floor ? p - floor : 0;
+        if (clean > 0) {
+          cleanSum += clean;
+          const tiltPow = 1 / (1 + (f / 450) * (f / 450));
+          const w = clean * tiltPow;
+          re[k] = w; re[fftSize - k] = w;
+        }
+      }
+
+      if (rawSum <= 0 || cleanSum <= 0) return null;
+      if (cleanSum / rawSum < profile.minTonality) return null;
+
+      fftInPlace(re, im, getFftPlan(fftSize), true);
+      const r0 = re[0];
+      if (r0 <= 0) return null;
+
+      const minTau = Math.max(2, Math.floor(sr / 1050));
+      const maxTau = Math.min(Math.floor(n * 0.55), Math.ceil(sr / 68));
+      if (maxTau <= minTau + 2) return null;
+
+      const { autoNorm } = getHannData(n);
+      const nsdf = new Float32Array(maxTau + 2);
+      for (let tau = 0; tau <= maxTau + 1; tau++) nsdf[tau] = re[tau] / (r0 * autoNorm[tau]);
+
+      let startTau = 1;
+      while (startTau < maxTau && nsdf[startTau] > 0) startTau++;
+      startTau = Math.max(startTau, minTau);
+
+      const keyMaxima = [];
+      let inPos = false, bTau = -1, bVal = -Infinity;
+      for (let tau = startTau; tau <= maxTau; tau++) {
+        const v = nsdf[tau];
+        if (v > 0) {
+          if (!inPos) { inPos = true; bTau = tau; bVal = v; }
+          else if (v > bVal) { bVal = v; bTau = tau; }
+        } else if (inPos) {
+          if (bTau >= minTau) keyMaxima.push({ tau: bTau, val: bVal });
+          inPos = false; bTau = -1; bVal = -Infinity;
+        }
+      }
+      if (inPos && bTau >= minTau) keyMaxima.push({ tau: bTau, val: bVal });
+      if (keyMaxima.length === 0) return null;
+
+      let gMax = 0;
+      for (const km of keyMaxima) if (km.val > gMax) gMax = km.val;
+      if (gMax < profile.minClarity) return null;
+
+      const pickThresh = gMax * 0.84;
+      let chosen = keyMaxima[0];
+      for (const km of keyMaxima) { if (km.val >= pickThresh) { chosen = km; break; } }
+
+      let refTau = chosen.tau;
+      if (chosen.tau > 1 && chosen.tau <= maxTau) {
+        const y0 = nsdf[chosen.tau - 1], y1 = nsdf[chosen.tau], y2 = nsdf[chosen.tau + 1];
+        const denom = 2 * (2 * y1 - y2 - y0);
+        if (Math.abs(denom) > 1e-12) {
+          const shift = (y2 - y0) / denom;
+          if (Math.abs(shift) < 1) refTau = chosen.tau + shift;
+        }
+      }
+
+      const freq = sr / refTau;
+      if (!Number.isFinite(freq) || freq < 68 || freq > 1050) return null;
+      return { frequency: freq, clarity: Math.min(1, chosen.val) };
+    }
+
     class OneEuroPitchFilter {
-      constructor(minCutoff = 1.15, beta = 0.085, dCutoff = 1.0) {
+      constructor(minCutoff = 1.25, beta = 0.09, dCutoff = 1.0) {
         this.minCutoff = minCutoff; this.beta = beta; this.dCutoff = dCutoff;
         this.xPrev = null; this.dxPrev = 0;
       }
@@ -874,24 +900,24 @@
     class AdaptivePitchTracker {
       constructor(mode = 'balanced') {
         this.profile = PROFILES[mode];
-        this.euro = new OneEuroPitchFilter(1.15, 0.085, 1.0);
+        this.euro = new OneEuroPitchFilter(1.25, 0.09, 1.0);
         this.medHistory = [];
-        this.ambientBins = null;
-        this.calBins = null;
+        this.calFloor = null;
+        this.calAccum = null;
         this.calCount = 0;
         this.calibrating = false;
-        this.noiseFloorRms = this.profile.minRms;
+        this.noiseFloorRms = this.profile.minBandRms;
         this.lockedFreq = null;
         this.pendingFreq = null;
         this.pendingStreak = 0;
         this.missStreak = 0;
       }
       setMode(mode) { this.profile = PROFILES[mode]; }
-      startCalibration() { this.calibrating = true; this.calBins = null; this.calCount = 0; }
+      startCalibration() { this.calibrating = true; this.calAccum = null; this.calCount = 0; }
       finishCalibration() {
         this.calibrating = false;
-        if (this.calBins && this.calCount > 0) this.ambientBins = this.calBins;
-        this.calBins = null; this.calCount = 0;
+        if (this.calAccum && this.calCount > 0) this.calFloor = this.calAccum;
+        this.calAccum = null; this.calCount = 0;
         return this.noiseFloorRms;
       }
       reset() {
@@ -903,8 +929,7 @@
         this.medHistory.push(freq);
         if (this.medHistory.length > 3) this.medHistory.shift();
         const sorted = [...this.medHistory].sort((a, b) => a - b);
-        const med = sorted[Math.floor(sorted.length / 2)];
-        return this.euro.push(med, dt);
+        return this.euro.push(sorted[Math.floor(sorted.length / 2)], dt);
       }
       snapSmooth(freq) {
         this.medHistory = [freq, freq];
@@ -912,43 +937,35 @@
         return freq;
       }
       process(rawSamples, sr, dt) {
-        const spec = computeNormalizedSpectrum(rawSamples, sr, this.ambientBins, this.profile.floorWeight);
+        const spec = computeGuitarBandPower(rawSamples, sr);
         if (this.calibrating) {
-          if (!this.calBins || this.calBins.length !== spec.mag.length) {
-            this.calBins = new Float32Array(spec.mag);
+          if (!this.calAccum || this.calAccum.length !== spec.power.length) {
+            this.calAccum = new Float32Array(spec.power);
           } else {
-            for (let k = 0; k < spec.mag.length; k++) {
-              this.calBins[k] = Math.max(this.calBins[k] * 0.92 + spec.mag[k] * 0.08, spec.mag[k] * 0.85);
+            for (let k = 0; k < spec.power.length; k++) {
+              this.calAccum[k] = Math.max(this.calAccum[k] * 0.85 + spec.power[k] * 0.15, spec.power[k] * 0.75);
             }
           }
           this.calCount++;
-          this.noiseFloorRms = Math.max(this.profile.minRms, this.noiseFloorRms * 0.7 + spec.rms * 0.3);
-          return { frequency: null, snrDb: 0, rms: spec.rms, noiseFloorRms: this.noiseFloorRms };
+          this.noiseFloorRms = Math.max(this.profile.minBandRms, this.noiseFloorRms * 0.7 + spec.bandRms * 0.3);
+          return { frequency: null, clarity: 0, rms: spec.bandRms, noiseFloorRms: this.noiseFloorRms };
         }
 
-        const res = analyzeComb(spec, this.profile, this.lockedFreq);
+        const res = detectMPMFromSpec(spec, rawSamples.length, sr, this.profile, this.calFloor);
         if (!res) {
-          if (!this.ambientBins || this.ambientBins.length !== spec.mag.length) {
-            this.ambientBins = new Float32Array(spec.mag);
-          } else {
-            for (let k = 0; k < spec.mag.length; k++) {
-              const r = spec.mag[k] < this.ambientBins[k] ? 0.12 : 0.03;
-              this.ambientBins[k] = this.ambientBins[k] * (1 - r) + spec.mag[k] * r;
-            }
-          }
-          const rr = spec.rms < this.noiseFloorRms ? 0.15 : 0.04;
-          this.noiseFloorRms = Math.max(this.profile.minRms, this.noiseFloorRms * (1 - rr) + spec.rms * rr);
+          const rr = spec.bandRms < this.noiseFloorRms ? 0.15 : 0.04;
+          this.noiseFloorRms = Math.max(this.profile.minBandRms, this.noiseFloorRms * (1 - rr) + spec.bandRms * rr);
           this.pendingFreq = null; this.pendingStreak = 0; this.missStreak++;
           if (this.missStreak > 8) { this.lockedFreq = null; this.medHistory = []; this.euro.reset(); }
-          return { frequency: null, snrDb: 0, rms: spec.rms, noiseFloorRms: this.noiseFloorRms };
+          return { frequency: null, clarity: 0, rms: spec.bandRms, noiseFloorRms: this.noiseFloorRms };
         }
 
-        const isNearLocked = this.lockedFreq !== null && Math.abs(1200 * Math.log2(res.frequency / this.lockedFreq)) <= 85;
+        const isNearLocked = this.lockedFreq !== null && Math.abs(1200 * Math.log2(res.frequency / this.lockedFreq)) <= 90;
         if (isNearLocked) {
           this.missStreak = 0; this.pendingFreq = null; this.pendingStreak = 0;
           const smoothed = this.pushSmooth(res.frequency, dt);
           this.lockedFreq = smoothed;
-          return { frequency: smoothed, snrDb: res.snrDb, rms: spec.rms, noiseFloorRms: this.noiseFloorRms };
+          return { frequency: smoothed, clarity: res.clarity, rms: spec.bandRms, noiseFloorRms: this.noiseFloorRms };
         }
 
         if (this.pendingFreq !== null && Math.abs(1200 * Math.log2(res.frequency / this.pendingFreq)) <= 50) {
@@ -963,10 +980,10 @@
           const snapped = this.snapSmooth(this.pendingFreq);
           this.lockedFreq = snapped;
           this.pendingFreq = null; this.pendingStreak = 0; this.missStreak = 0;
-          return { frequency: snapped, snrDb: res.snrDb, rms: spec.rms, noiseFloorRms: this.noiseFloorRms };
+          return { frequency: snapped, clarity: res.clarity, rms: spec.bandRms, noiseFloorRms: this.noiseFloorRms };
         }
 
-        return { frequency: this.lockedFreq, snrDb: res.snrDb, rms: spec.rms, noiseFloorRms: this.noiseFloorRms };
+        return { frequency: this.lockedFreq, clarity: res.clarity, rms: spec.bandRms, noiseFloorRms: this.noiseFloorRms };
       }
     }
 
@@ -1033,13 +1050,13 @@
     }
     function hideBanner() { document.getElementById('banner').classList.remove('show'); }
 
-    function updateMeter(rms, floor, snrDb) {
+    function updateMeter(rms, floor, clarity) {
       const sDb = rmsToDb(rms), fDb = rmsToDb(floor);
       document.getElementById('inputDbLabel').textContent = `Input: ${sDb.toFixed(0)} dBFS`;
       document.getElementById('floorDbLabel').textContent = `Room floor: ${fDb.toFixed(0)} dBFS`;
       document.getElementById('meterFill').style.width = `${dbToPct(sDb)}%`;
       document.getElementById('meterFloor').style.left = `${dbToPct(fDb)}%`;
-      document.getElementById('snrLabel').textContent = snrDb > 0 ? `Peak SNR: +${snrDb.toFixed(0)} dB` : 'Peak SNR: —';
+      document.getElementById('clarityLabel').textContent = clarity > 0 ? `Clarity: ${Math.round(clarity * 100)}%` : 'Clarity: —';
     }
 
     function updateGauge({ note, octave, cents, freq, target, stringNum }) {
@@ -1216,13 +1233,12 @@
         const loop = (now) => {
           if (!isListening) return;
 
-          // Run FFT analysis at ~30 Hz (33ms hop) for snappy peg response & cool iPhone CPU.
           if (lastAnalysisAt === 0 || now - lastAnalysisAt >= 30) {
             const dt = lastAnalysisAt > 0 ? (now - lastAnalysisAt) / 1000 : 1 / 30;
             lastAnalysisAt = now;
             analyser.getFloatTimeDomainData(buf);
             const frame = tracker.process(buf, ctx.sampleRate, dt);
-            updateMeter(frame.rms, frame.noiseFloorRms, frame.snrDb);
+            updateMeter(frame.rms, frame.noiseFloorRms, frame.clarity);
 
             if (frame.frequency !== null) {
               lastValidAt = now;
@@ -1230,13 +1246,12 @@
               const mapped = mapFreq(frame.frequency);
               updateGauge(mapped);
               if (prevActive !== activeStringNum) renderStrings();
-            } else if (now - lastValidAt > 750) {
+            } else if (now - lastValidAt > 650) {
               if (activeStringNum !== null) { activeStringNum = null; renderStrings(); }
               updateGauge({ note: null, octave: null, cents: 0, freq: null, target: null, stringNum: null });
             }
           }
 
-          // Smooth 60fps needle rendering (no CSS transition fighting JS updates).
           displayDeg += (targetDeg - displayDeg) * 0.34;
           if (Math.abs(targetDeg - displayDeg) < 0.05) displayDeg = targetDeg;
           needleEl.style.transform = `rotate(${displayDeg.toFixed(2)}deg)`;
@@ -1266,13 +1281,13 @@
       const btn = document.getElementById('calibrateBtn');
       btn.disabled = true;
       btn.textContent = 'Sampling (1s)...';
-      showBanner('Calibrating room noise spectrum...', 'Stay quiet for 1 second so Fretline learns the background frequencies.', '#F59E0B');
+      showBanner('Calibrating room noise...', 'Stay quiet for 1 second so Fretline learns your room noise profile.', '#F59E0B');
       tracker.startCalibration();
       setTimeout(() => {
         const floor = tracker.finishCalibration();
         btn.disabled = false;
         btn.textContent = 'Calibrate Room (1s)';
-        showBanner('Room noise profile learned', `Per-frequency background noise mapped (${rmsToDb(floor).toFixed(0)} dBFS). Pluck a string!`, '#10B981');
+        showBanner('Room noise profile learned', `Background floor mapped (${rmsToDb(floor).toFixed(0)} dBFS). Pluck a string!`, '#10B981');
         setTimeout(() => hideBanner(), 2600);
       }, 1000);
     });

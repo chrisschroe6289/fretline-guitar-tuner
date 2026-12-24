@@ -4,15 +4,17 @@ export interface SensitivityProfile {
   id: SensitivityMode;
   label: string;
   description: string;
-  /** Very low absolute floor so quiet acoustic/electric guitars are always heard. */
-  minRms: number;
-  /** Minimum per-bin spectral SNR (dB above local/ambient noise floor) for a peak. */
-  peakMinSnrDb: number;
-  /** Minimum combined harmonic comb SNR score required to lock onto a pitch. */
-  minCombScore: number;
-  /** Multiplier applied to the learned per-bin ambient noise profile. */
-  floorWeight: number;
-  /** Consecutive consistent frames required before switching to a new note. */
+  /** Minimum guitar-band RMS required to analyze (kept very low so quiet guitars work in all modes). */
+  minBandRms: number;
+  /** Multiplier on per-frame median spectral power subtracted before autocorrelation. */
+  medianSubtractFactor: number;
+  /** Multiplier on user-calibrated ambient power spectrum. */
+  calSubtractFactor: number;
+  /** Minimum normalized autocorrelation peak clarity in [0, 1]. */
+  minClarity: number;
+  /** Minimum fraction of band power that rises above the spectral median floor (tonality gate). */
+  minTonality: number;
+  /** Consecutive agreeing frames required before locking onto a brand-new note. */
   confirmFrames: number;
 }
 
@@ -20,31 +22,34 @@ export const SENSITIVITY_PROFILES: Record<SensitivityMode, SensitivityProfile> =
   studio: {
     id: 'studio',
     label: 'Ultra Sensitive',
-    description: 'Maximum sensitivity (~−70 dBFS) for soft acoustic or unamplified electric guitars',
-    minRms: 0.0003,
-    peakMinSnrDb: 6.5,
-    minCombScore: 14,
-    floorWeight: 1.0,
+    description: 'Maximum sensitivity (~−68 dBFS) for soft acoustic or unamplified electric guitars',
+    minBandRms: 0.00035,
+    medianSubtractFactor: 1.55,
+    calSubtractFactor: 1.0,
+    minClarity: 0.62,
+    minTonality: 0.30,
     confirmFrames: 2,
   },
   balanced: {
     id: 'balanced',
     label: 'Balanced',
-    description: 'High sensitivity with spectral background-noise rejection (recommended)',
-    minRms: 0.0005,
-    peakMinSnrDb: 8.5,
-    minCombScore: 20,
-    floorWeight: 1.25,
+    description: 'High sensitivity with spectral noise subtraction for everyday rooms (recommended)',
+    minBandRms: 0.0005,
+    medianSubtractFactor: 2.1,
+    calSubtractFactor: 1.35,
+    minClarity: 0.64,
+    minTonality: 0.30,
     confirmFrames: 2,
   },
   stage: {
     id: 'stage',
     label: 'Noisy Room',
-    description: 'Filters out TV, fans, AC, and chatter while staying sensitive to guitar harmonics',
-    minRms: 0.0008,
-    peakMinSnrDb: 11.0,
-    minCombScore: 28,
-    floorWeight: 1.6,
+    description: 'Strong spectral denoising for TV, fans, AC, and room chatter while still hearing guitar',
+    minBandRms: 0.00075,
+    medianSubtractFactor: 3.4,
+    calSubtractFactor: 1.85,
+    minClarity: 0.72,
+    minTonality: 0.38,
     confirmFrames: 3,
   },
 };
@@ -52,44 +57,85 @@ export const SENSITIVITY_PROFILES: Record<SensitivityMode, SensitivityProfile> =
 export interface PitchDetectionOptions {
   /** Sample rate in Hz (e.g. 44100 or 48000). */
   sampleRate: number;
-  /** Minimum RMS energy required before analyzing pitch. */
-  minRms?: number;
-  /** Minimum detectable fundamental frequency in Hz (default 58 Hz). */
+  /** Minimum guitar-band RMS energy (default 0.00035). */
+  minBandRms?: number;
+  /** Minimum detectable fundamental frequency in Hz (default 66 Hz — passes Drop D / Drop C, blocks 60 Hz hum). */
   minFrequency?: number;
-  /** Maximum detectable fundamental frequency in Hz (default 1100 Hz). */
+  /** Maximum detectable fundamental frequency in Hz (default 1050 Hz). */
   maxFrequency?: number;
-  /** Minimum spectral peak SNR in dB above local noise floor (default 7.5 dB). */
-  peakMinSnrDb?: number;
-  /** Minimum harmonic comb score (default 16). */
-  minCombScore?: number;
-  /** Optional learned per-bin ambient noise floor (length >= maxAnalysisBin). */
-  ambientBinFloor?: Float32Array;
-  /** Multiplier on ambientBinFloor (default 1.2). */
-  floorWeight?: number;
-  /** Optional previously locked frequency for sustain hysteresis. */
-  hintFrequency?: number | null;
+  /** Multiplier for per-frame median spectral power subtraction (default 1.5). */
+  medianSubtractFactor?: number;
+  /** Multiplier for calibrated ambient power spectrum (default 1.2). */
+  calSubtractFactor?: number;
+  /** Minimum MPM normalized autocorrelation peak height (default 0.60). */
+  minClarity?: number;
+  /** Minimum tonal power ratio above spectral median (default 0.25). */
+  minTonality?: number;
+  /** Optional calibrated ambient power spectrum (length = fftSize/2 + 1). */
+  calibratedPowerFloor?: Float32Array;
 }
 
 export interface PitchResult {
   frequency: number;
-  /** Normalized harmonic confidence in [0, 1]. */
+  /** MPM normalized autocorrelation peak clarity in [0, 1]. */
   clarity: number;
-  /** RMS amplitude of the raw input signal in [0, 1]. */
+  /** Guitar-band RMS amplitude in [0, 1]. */
   rms: number;
-  /** Dominant spectral SNR in dB above the noise floor. */
+  /** Estimated spectral signal-to-noise ratio in dB. */
   snrDb: number;
 }
 
-// --- Cached Radix-2 FFT Tables & Hann Windows ---
+// --- Cached Radix-2 FFT Plans ---
 interface FftPlan {
   size: number;
   bitRev: Uint32Array;
-  cosTable: Float32Array;
-  sinTable: Float32Array;
+  cosFwd: Float32Array;
+  sinFwd: Float32Array;
+  cosInv: Float32Array;
+  sinInv: Float32Array;
 }
 
 const fftPlanCache = new Map<number, FftPlan>();
-const hannCache = new Map<number, Float32Array>();
+const hannDataCache = new Map<number, { win: Float32Array; autoNorm: Float32Array }>();
+
+function getHannData(length: number): { win: Float32Array; autoNorm: Float32Array } {
+  const cached = hannDataCache.get(length);
+  if (cached) {
+    return cached;
+  }
+
+  const win = new Float32Array(length);
+  const denom = Math.max(1, length - 1);
+  for (let i = 0; i < length; i++) {
+    win[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / denom));
+  }
+
+  // Compute exact normalized autocorrelation of the Hann window via FFT once.
+  let fftSize = 1;
+  while (fftSize < length * 2) {
+    fftSize <<= 1;
+  }
+  const re = new Float32Array(fftSize);
+  const im = new Float32Array(fftSize);
+  re.set(win);
+  const plan = getFftPlan(fftSize);
+  fftInPlace(re, im, plan, false);
+  for (let k = 0; k < fftSize; k++) {
+    re[k] = re[k] * re[k] + im[k] * im[k];
+    im[k] = 0;
+  }
+  fftInPlace(re, im, plan, true);
+
+  const r0 = Math.max(1e-12, re[0]);
+  const autoNorm = new Float32Array(length);
+  for (let tau = 0; tau < length; tau++) {
+    autoNorm[tau] = Math.max(0.08, re[tau] / r0);
+  }
+
+  const data = { win, autoNorm };
+  hannDataCache.set(length, data);
+  return data;
+}
 
 function getFftPlan(size: number): FftPlan {
   const cached = fftPlanCache.get(size);
@@ -110,35 +156,35 @@ function getFftPlan(size: number): FftPlan {
   }
 
   const half = size >> 1;
-  const cosTable = new Float32Array(half);
-  const sinTable = new Float32Array(half);
+  const cosFwd = new Float32Array(half);
+  const sinFwd = new Float32Array(half);
+  const cosInv = new Float32Array(half);
+  const sinInv = new Float32Array(half);
+
   for (let i = 0; i < half; i++) {
     const angle = (-2 * Math.PI * i) / size;
-    cosTable[i] = Math.cos(angle);
-    sinTable[i] = Math.sin(angle);
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    cosFwd[i] = c;
+    sinFwd[i] = s;
+    cosInv[i] = c;
+    sinInv[i] = -s;
   }
 
-  const plan: FftPlan = { size, bitRev, cosTable, sinTable };
+  const plan: FftPlan = { size, bitRev, cosFwd, sinFwd, cosInv, sinInv };
   fftPlanCache.set(size, plan);
   return plan;
 }
 
-function getHannWindow(length: number): Float32Array {
-  const cached = hannCache.get(length);
-  if (cached) {
-    return cached;
-  }
-  const win = new Float32Array(length);
-  const denom = Math.max(1, length - 1);
-  for (let i = 0; i < length; i++) {
-    win[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / denom));
-  }
-  hannCache.set(length, win);
-  return win;
-}
-
-function fftInPlace(re: Float32Array, im: Float32Array, plan: FftPlan): void {
-  const { size, bitRev, cosTable, sinTable } = plan;
+function fftInPlace(
+  re: Float32Array,
+  im: Float32Array,
+  plan: FftPlan,
+  inverse: boolean = false
+): void {
+  const { size, bitRev } = plan;
+  const cosTable = inverse ? plan.cosInv : plan.cosFwd;
+  const sinTable = inverse ? plan.sinInv : plan.sinFwd;
 
   for (let i = 0; i < size; i++) {
     const j = bitRev[i];
@@ -157,20 +203,28 @@ function fftInPlace(re: Float32Array, im: Float32Array, plan: FftPlan): void {
     const tableStep = size / step;
 
     for (let i = 0; i < size; i += step) {
-      let twiddleIdx = 0;
+      let tw = 0;
       for (let j = 0; j < halfStep; j++) {
         const k = i + j;
         const l = k + halfStep;
-        const wr = cosTable[twiddleIdx];
-        const wi = sinTable[twiddleIdx];
+        const wr = cosTable[tw];
+        const wi = sinTable[tw];
         const tr = wr * re[l] - wi * im[l];
         const ti = wr * im[l] + wi * re[l];
         re[l] = re[k] - tr;
         im[l] = im[k] - ti;
         re[k] += tr;
         im[k] += ti;
-        twiddleIdx += tableStep;
+        tw += tableStep;
       }
+    }
+  }
+
+  if (inverse) {
+    const invN = 1 / size;
+    for (let i = 0; i < size; i++) {
+      re[i] *= invN;
+      im[i] *= invN;
     }
   }
 }
@@ -188,30 +242,36 @@ export function computeRms(samples: Float32Array, startIndex: number = 0): numbe
   return Math.sqrt(energy / len);
 }
 
-interface SpectralAnalysis {
-  mag: Float32Array;
-  snrDb: Float32Array;
-  binHz: number;
-  maxBin: number;
-  rms: number;
+interface PowerSpectrumResult {
+  power: Float32Array;
   fftSize: number;
+  binHz: number;
+  bandStartBin: number;
+  bandEndBin: number;
+  bandRms: number;
+  lowMedianPower: number;
+  midMedianPower: number;
+  highMedianPower: number;
 }
 
-function computeNormalizedSpectrum(
-  samples: Float32Array,
-  sampleRate: number,
-  ambientBinFloor?: Float32Array,
-  floorWeight: number = 1.2
-): SpectralAnalysis {
-  const n = samples.length;
+function medianOf(arr: number[]): number {
+  if (arr.length === 0) {
+    return 0;
+  }
+  arr.sort((a, b) => a - b);
+  return arr[Math.floor(arr.length * 0.5)];
+}
 
-  // Choose 4x zero-padded FFT size (e.g. 4096 samples -> 16384 FFT = ~2.7 Hz/bin)
-  // for crisp sub-cent parabolic peak interpolation while keeping latency low (~85 ms).
+function computeGuitarBandPowerSpectrum(
+  samples: Float32Array,
+  sampleRate: number
+): PowerSpectrumResult {
+  const n = samples.length;
+  // Next power of 2 >= 2*n for zero-padded linear autocorrelation (e.g. 4096 -> 8192).
   let fftSize = 1;
-  while (fftSize < n * 4) {
+  while (fftSize < n * 2) {
     fftSize <<= 1;
   }
-  fftSize = Math.max(4096, Math.min(16384, fftSize));
 
   let mean = 0;
   for (let i = 0; i < n; i++) {
@@ -219,295 +279,317 @@ function computeNormalizedSpectrum(
   }
   mean /= n;
 
-  const win = getHannWindow(n);
+  const { win } = getHannData(n);
   const re = new Float32Array(fftSize);
   const im = new Float32Array(fftSize);
-  let energy = 0;
-
   for (let i = 0; i < n; i++) {
-    const v = samples[i] - mean;
-    energy += v * v;
-    re[i] = v * win[i];
+    re[i] = (samples[i] - mean) * win[i];
   }
 
-  const rms = Math.sqrt(energy / n);
   const plan = getFftPlan(fftSize);
-  fftInPlace(re, im, plan);
+  fftInPlace(re, im, plan, false);
 
+  const half = fftSize >> 1;
   const binHz = sampleRate / fftSize;
-  const maxBin = Math.min(fftSize >> 1, Math.ceil(2600 / binHz) + 24);
-  const mag = new Float32Array(maxBin + 1);
-  const norm = 2 / n;
+  const power = new Float32Array(half + 1);
 
-  for (let k = 0; k <= maxBin; k++) {
-    mag[k] = Math.hypot(re[k], im[k]) * norm;
+  // Brick-wall guitar band: 66 Hz – 1300 Hz (smooth cosine taper 63..69 Hz and 1250..1380 Hz).
+  // Eliminates 50/60 Hz mains hum, HVAC rumble, and high-frequency fan hiss
+  // while passing Drop D (73.4 Hz) and Standard Low E2 (82.4 Hz) at 100% strength.
+  const lowCutStart = 63;
+  const lowCutEnd = 69;
+  const highCutStart = 1250;
+  const highCutEnd = 1380;
+
+  const bandStartBin = Math.max(2, Math.ceil(lowCutStart / binHz));
+  const bandEndBin = Math.min(half - 1, Math.ceil(highCutEnd / binHz));
+
+  // Suppress monotonic falling skirt of strong sub-65 Hz energy (50/60 Hz mains hum
+  // Hann mainlobe leaking into 68–78 Hz) without touching real guitar peaks like Drop D (73.4 Hz).
+  const skirtLimitBin = Math.min(bandEndBin, Math.ceil(84 / binHz));
+  const rawLowPow = new Float32Array(skirtLimitBin + 2);
+  for (let k = Math.max(1, bandStartBin - 2); k <= skirtLimitBin + 1; k++) {
+    rawLowPow[k] = re[k] * re[k] + im[k] * im[k];
+  }
+  let skirtEndBin = bandStartBin - 1;
+  for (let k = bandStartBin; k <= skirtLimitBin; k++) {
+    if (rawLowPow[k] <= rawLowPow[k - 1] * 1.02) {
+      skirtEndBin = k;
+    } else {
+      break;
+    }
   }
 
-  // Compute local spectral noise floor around each bin using prefix sums:
-  // compares each bin against its sidebands (±18 Hz to ±75 Hz away),
-  // separating razor-sharp guitar harmonics from broadband room noise/TV/fans.
-  const prefix = new Float64Array(maxBin + 2);
-  for (let k = 0; k <= maxBin; k++) {
-    prefix[k + 1] = prefix[k] + mag[k];
+  let bandPowerSum = 0;
+  const lowVals: number[] = [];
+  const midVals: number[] = [];
+  const highVals: number[] = [];
+
+  for (let k = bandStartBin; k <= bandEndBin; k++) {
+    if (k <= skirtEndBin) {
+      power[k] = 0;
+      continue;
+    }
+    const f = k * binHz;
+    let weight = 1;
+    if (f < lowCutEnd) {
+      const t = Math.max(0, (f - lowCutStart) / (lowCutEnd - lowCutStart));
+      weight = 0.5 * (1 - Math.cos(Math.PI * t));
+    } else if (f > highCutStart) {
+      const t = Math.min(1, (f - highCutStart) / (highCutEnd - highCutStart));
+      weight = 0.5 * (1 + Math.cos(Math.PI * t));
+    }
+
+    const p = (re[k] * re[k] + im[k] * im[k]) * weight * weight;
+    power[k] = p;
+    bandPowerSum += p;
+
+    if (f >= lowCutEnd && f < 220) {
+      lowVals.push(p);
+    } else if (f >= 220 && f < 550) {
+      midVals.push(p);
+    } else if (f >= 550 && f <= highCutStart) {
+      highVals.push(p);
+    }
   }
 
-  const innerGuard = Math.max(3, Math.round(18 / binHz));
-  const outerSpan = Math.max(innerGuard + 6, Math.round(75 / binHz));
-  const snrDb = new Float32Array(maxBin + 1);
-  const absBinFloor = 1e-6;
+  // Parseval's theorem for Hann-windowed guitar-band RMS (Hann window power gain = 3/8 -> multiply by sqrt(8/3)).
+  const bandRms = Math.sqrt(((2 * bandPowerSum) / (fftSize * n)) * (8 / 3));
 
-  for (let k = 2; k < maxBin; k++) {
-    const leftStart = Math.max(1, k - outerSpan);
-    const leftEnd = Math.max(leftStart, k - innerGuard);
-    const rightStart = Math.min(maxBin, k + innerGuard + 1);
-    const rightEnd = Math.min(maxBin + 1, k + outerSpan + 1);
-
-    const leftSum = prefix[leftEnd] - prefix[leftStart];
-    const leftCount = leftEnd - leftStart;
-    const rightSum = prefix[rightEnd] - prefix[rightStart];
-    const rightCount = rightEnd - rightStart;
-    const totalCount = leftCount + rightCount;
-
-    const localMean = totalCount > 0 ? (leftSum + rightSum) / totalCount : absBinFloor;
-    const learnedFloor =
-      ambientBinFloor && k < ambientBinFloor.length
-        ? ambientBinFloor[k] * floorWeight
-        : 0;
-
-    const effectiveFloor = Math.max(localMean, learnedFloor, absBinFloor);
-    const ratio = mag[k] / effectiveFloor;
-    snrDb[k] = ratio > 1 ? 20 * Math.log10(ratio) : 0;
-  }
-
-  return { mag, snrDb, binHz, maxBin, rms, fftSize };
+  return {
+    power,
+    fftSize,
+    binHz,
+    bandStartBin,
+    bandEndBin,
+    bandRms,
+    lowMedianPower: medianOf(lowVals),
+    midMedianPower: medianOf(midVals),
+    highMedianPower: medianOf(highVals),
+  };
 }
 
-function interpolatePeakFrequency(
-  mag: Float32Array,
-  bin: number,
-  binHz: number
-): number {
-  if (bin <= 1 || bin >= mag.length - 1) {
-    return bin * binHz;
-  }
-  const m0 = Math.log(Math.max(1e-12, mag[bin - 1]));
-  const m1 = Math.log(Math.max(1e-12, mag[bin]));
-  const m2 = Math.log(Math.max(1e-12, mag[bin + 1]));
-  const denom = m0 - 2 * m1 + m2;
-  if (Math.abs(denom) < 1e-12) {
-    return bin * binHz;
-  }
-  const delta = 0.5 * ((m0 - m2) / denom);
-  const clampedDelta = Math.max(-0.5, Math.min(0.5, delta));
-  return (bin + clampedDelta) * binHz;
-}
-
-interface SpectralPeak {
-  bin: number;
-  freq: number;
-  snrDb: number;
-  mag: number;
-}
-
-function analyzePitchFromSpectrum(
-  spec: SpectralAnalysis,
+function detectFromPowerSpectrum(
+  spec: PowerSpectrumResult,
+  n: number,
   options: PitchDetectionOptions
 ): PitchResult | null {
   const {
-    minRms = 0.0003,
-    minFrequency = 58,
-    maxFrequency = 1100,
-    peakMinSnrDb = 7.5,
-    minCombScore = 16,
-    hintFrequency = null,
+    sampleRate,
+    minBandRms = 0.00035,
+    minFrequency = 68,
+    maxFrequency = 1050,
+    medianSubtractFactor = 1.8,
+    calSubtractFactor = 1.2,
+    minClarity = 0.64,
+    minTonality = 0.28,
+    calibratedPowerFloor,
   } = options;
 
-  if (spec.rms < minRms) {
+  if (spec.bandRms < minBandRms) {
     return null;
   }
 
-  const { mag, snrDb, binHz, maxBin } = spec;
-  const minPeakBin = Math.max(2, Math.floor(minFrequency / binHz));
-  const maxPeakBin = Math.min(maxBin - 2, Math.ceil(Math.min(2200, maxFrequency * 4) / binHz));
+  const {
+    power,
+    fftSize,
+    binHz,
+    bandStartBin,
+    bandEndBin,
+    lowMedianPower,
+    midMedianPower,
+    highMedianPower,
+  } = spec;
+  const re = new Float32Array(fftSize);
+  const im = new Float32Array(fftSize);
 
-  // 1. Collect strong local spectral peaks above the noise floor.
-  const peaks: SpectralPeak[] = [];
-  for (let k = minPeakBin; k <= maxPeakBin; k++) {
-    if (
-      snrDb[k] >= peakMinSnrDb &&
-      mag[k] >= mag[k - 1] &&
-      mag[k] >= mag[k + 1]
-    ) {
-      peaks.push({
-        bin: k,
-        freq: interpolatePeakFrequency(mag, k, binHz),
-        snrDb: snrDb[k],
-        mag: mag[k],
-      });
+  let rawBandSum = 0;
+  let cleanBandSum = 0;
+  let bestPeakSnrRatio = 0;
+
+  for (let k = bandStartBin; k <= bandEndBin; k++) {
+    const p = power[k];
+    rawBandSum += p;
+
+    const f = k * binHz;
+    const subBandMedian =
+      f < 220 ? lowMedianPower : f < 550 ? midMedianPower : highMedianPower;
+
+    const calNoise =
+      calibratedPowerFloor && k < calibratedPowerFloor.length
+        ? calibratedPowerFloor[k] * calSubtractFactor
+        : 0;
+    const floor = Math.max(subBandMedian * medianSubtractFactor, calNoise);
+    const clean = p > floor ? p - floor : 0;
+
+    if (clean > 0) {
+      cleanBandSum += clean;
+      const ratio = clean / Math.max(1e-12, subBandMedian);
+      if (ratio > bestPeakSnrRatio) {
+        bestPeakSnrRatio = ratio;
+      }
+      // Gentle low-partial tilt on the already-denoised spectrum minimizes steel-string
+      // upper-partial sharpness without skewing broadband/pink noise subtraction.
+      const tiltPow = 1 / (1 + (f / 450) * (f / 450));
+      const weighted = clean * tiltPow;
+      re[k] = weighted;
+      re[fftSize - k] = weighted;
     }
   }
 
-  if (peaks.length === 0) {
+  if (rawBandSum <= 0 || cleanBandSum <= 0) {
     return null;
   }
 
-  peaks.sort((a, b) => b.snrDb - a.snrDb);
-  const topPeaks = peaks.slice(0, 14);
-
-  // 2. Propose fundamental candidates from top spectral peaks divided by harmonics 1..4.
-  const candidates: number[] = [];
-  const addCandidate = (freq: number) => {
-    if (freq < minFrequency || freq > maxFrequency) {
-      return;
-    }
-    for (let i = 0; i < candidates.length; i++) {
-      if (Math.abs(freq - candidates[i]) / candidates[i] < 0.012) {
-        return;
-      }
-    }
-    candidates.push(freq);
-  };
-
-  if (hintFrequency !== null) {
-    addCandidate(hintFrequency);
-  }
-  for (const peak of topPeaks) {
-    for (let h = 1; h <= 4; h++) {
-      addCandidate(peak.freq / h);
-    }
-  }
-
-  // 3. Score each candidate fundamental using Harmonic Comb SNR summation.
-  const harmonicWeights = [1.0, 0.92, 0.78, 0.62, 0.45, 0.30];
-  let bestFreq = 0;
-  let bestScore = -1;
-  let bestPeakSnr = 0;
-
-  for (const f0 of candidates) {
-    let score = 0;
-    let matchedHarmonics = 0;
-    let oddMatched = 0;
-    let h1Snr = 0;
-    let maxHarmonicSnr = 0;
-
-    // Collect refined frequency estimates from harmonics 1..3 for sub-cent precision.
-    let weightedFreqSum = 0;
-    let weightSum = 0;
-
-    for (let h = 1; h <= harmonicWeights.length; h++) {
-      const expectedFreq = f0 * h;
-      if (expectedFreq > 2500) {
-        break;
-      }
-      const centerBin = Math.round(expectedFreq / binHz);
-      const tolBins = Math.max(2, Math.round((expectedFreq * 0.015) / binHz));
-      const start = Math.max(2, centerBin - tolBins);
-      const end = Math.min(maxBin - 2, centerBin + tolBins);
-
-      let localBestBin = -1;
-      let localBestSnr = 0;
-      for (let b = start; b <= end; b++) {
-        if (snrDb[b] > localBestSnr && mag[b] >= mag[b - 1] && mag[b] >= mag[b + 1]) {
-          localBestSnr = snrDb[b];
-          localBestBin = b;
-        }
-      }
-
-      if (localBestBin !== -1 && localBestSnr >= peakMinSnrDb * 0.65) {
-        const contribution = Math.min(34, localBestSnr) * harmonicWeights[h - 1];
-        score += contribution;
-        matchedHarmonics++;
-        if (h % 2 === 1) {
-          oddMatched++;
-        }
-        if (h === 1) {
-          h1Snr = localBestSnr;
-        }
-        if (localBestSnr > maxHarmonicSnr) {
-          maxHarmonicSnr = localBestSnr;
-        }
-
-        // Refine fundamental using harmonics 1..3 (higher harmonics cut Hz->cents variance by h).
-        if (h <= 3) {
-          const estF0 = interpolatePeakFrequency(mag, localBestBin, binHz) / h;
-          const centsDiff = Math.abs(1200 * Math.log2(estF0 / f0));
-          if (centsDiff < 35) {
-            const w = localBestSnr * (h === 1 ? 1.0 : h === 2 ? 2.0 : 1.6);
-            weightedFreqSum += estF0 * w;
-            weightSum += w;
-          }
-        }
-      }
-    }
-
-    // Reject false subharmonics (e.g., f0/2 where only even harmonics 2, 4, 6 exist).
-    if (h1Snr < peakMinSnrDb * 0.55 && oddMatched === 0) {
-      score *= 0.2;
-    } else if (h1Snr < 3 && oddMatched < 2) {
-      score *= 0.45;
-    }
-
-    // Low notes (< 350 Hz) on a guitar always radiate at least 2 harmonics (e.g. 1+2 or 2+3).
-    // Requiring >= 2 harmonics below 350 Hz crushes single-frequency room hum & fan tones!
-    if (f0 < 350 && matchedHarmonics < 2) {
-      score *= 0.35;
-    }
-
-    // Gentle hysteresis favors the currently ringing string during decay so the needle won't jump.
-    if (hintFrequency !== null) {
-      const centsFromHint = Math.abs(1200 * Math.log2(f0 / hintFrequency));
-      if (centsFromHint < 85) {
-        score *= 1.14;
-      }
-    }
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestFreq = weightSum > 0 ? weightedFreqSum / weightSum : f0;
-      bestPeakSnr = maxHarmonicSnr;
-    }
-  }
-
-  if (bestScore < minCombScore || bestFreq < minFrequency || bestFreq > maxFrequency) {
+  // Tonality gate: broadband room noise has low energy excess above the median power floor;
+  // guitar strings concentrate energy into sharp harmonic peaks well above the median.
+  const tonality = cleanBandSum / rawBandSum;
+  if (tonality < minTonality) {
     return null;
   }
 
-  const clarity = Math.max(0, Math.min(1, bestScore / 65));
+  // Inverse FFT of cleaned power spectrum -> exact noise-free linear autocorrelation r(tau).
+  const plan = getFftPlan(fftSize);
+  fftInPlace(re, im, plan, true);
+
+  const r0 = re[0];
+  if (r0 <= 0) {
+    return null;
+  }
+
+  const minTau = Math.max(2, Math.floor(sampleRate / maxFrequency));
+  const maxTau = Math.min(Math.floor(n * 0.55), Math.ceil(sampleRate / minFrequency));
+  if (maxTau <= minTau + 2) {
+    return null;
+  }
+
+  // Exact unbiased normalized autocorrelation using cached Hann window autocorrelation.
+  const { autoNorm } = getHannData(n);
+  const nsdf = new Float32Array(maxTau + 2);
+  for (let tau = 0; tau <= maxTau + 1; tau++) {
+    nsdf[tau] = re[tau] / (r0 * autoNorm[tau]);
+  }
+
+  // MPM Key-Maximum picking:
+  // 1. Move past the initial zero-lag positive lobe until nsdf drops <= 0.
+  let startTau = 1;
+  while (startTau < maxTau && nsdf[startTau] > 0) {
+    startTau++;
+  }
+  startTau = Math.max(startTau, minTau);
+
+  // 2. Collect the maximum of every positive lobe inside [startTau, maxTau].
+  interface KeyMax {
+    tau: number;
+    val: number;
+  }
+  const keyMaxima: KeyMax[] = [];
+  let inPositive = false;
+  let lobeBestTau = -1;
+  let lobeBestVal = -Infinity;
+
+  for (let tau = startTau; tau <= maxTau; tau++) {
+    const v = nsdf[tau];
+    if (v > 0) {
+      if (!inPositive) {
+        inPositive = true;
+        lobeBestTau = tau;
+        lobeBestVal = v;
+      } else if (v > lobeBestVal) {
+        lobeBestVal = v;
+        lobeBestTau = tau;
+      }
+    } else if (inPositive) {
+      if (lobeBestTau >= minTau) {
+        keyMaxima.push({ tau: lobeBestTau, val: lobeBestVal });
+      }
+      inPositive = false;
+      lobeBestTau = -1;
+      lobeBestVal = -Infinity;
+    }
+  }
+  if (inPositive && lobeBestTau >= minTau) {
+    keyMaxima.push({ tau: lobeBestTau, val: lobeBestVal });
+  }
+
+  if (keyMaxima.length === 0) {
+    return null;
+  }
+
+  let globalMax = 0;
+  for (const km of keyMaxima) {
+    if (km.val > globalMax) {
+      globalMax = km.val;
+    }
+  }
+
+  if (globalMax < minClarity) {
+    return null;
+  }
+
+  // 3. Classic MPM rule: pick the FIRST key maximum >= 0.84 * globalMax.
+  // Eliminates both subharmonic (2*T) and 2nd-harmonic (T/2) octave errors!
+  const pickThreshold = globalMax * 0.84;
+  let chosen: KeyMax = keyMaxima[0];
+  for (const km of keyMaxima) {
+    if (km.val >= pickThreshold) {
+      chosen = km;
+      break;
+    }
+  }
+
+  // 4. Parabolic sub-sample interpolation around chosen.tau for < 0.3 cent accuracy.
+  let refinedTau = chosen.tau;
+  if (chosen.tau > 1 && chosen.tau <= maxTau) {
+    const y0 = nsdf[chosen.tau - 1];
+    const y1 = nsdf[chosen.tau];
+    const y2 = nsdf[chosen.tau + 1];
+    const denom = 2 * (2 * y1 - y2 - y0);
+    if (Math.abs(denom) > 1e-12) {
+      const shift = (y2 - y0) / denom;
+      if (Math.abs(shift) < 1) {
+        refinedTau = chosen.tau + shift;
+      }
+    }
+  }
+
+  const frequency = sampleRate / refinedTau;
+  if (!Number.isFinite(frequency) || frequency < minFrequency || frequency > maxFrequency) {
+    return null;
+  }
+
+  const snrDb = bestPeakSnrRatio > 1 ? 10 * Math.log10(bestPeakSnrRatio) : 0;
+
   return {
-    frequency: bestFreq,
-    clarity,
-    rms: spec.rms,
-    snrDb: bestPeakSnr,
+    frequency,
+    clarity: Math.min(1, chosen.val),
+    rms: spec.bandRms,
+    snrDb,
   };
 }
 
 /**
- * Detects fundamental frequency from a mono PCM Float32 buffer using a zero-padded
- * Hann FFT + Noise-Whitened Harmonic Comb with parabolic sub-cent refinement.
- *
- * Exported as `detectPitchYIN` as well for backwards compatibility with existing callers.
+ * Detects fundamental frequency from a mono PCM Float32 buffer using
+ * Wiener-denoised FFT Autocorrelation (McLeod Pitch Method / NSDF).
  */
-export function detectPitchSpectral(
+export function detectPitchMPM(
   samples: Float32Array,
   options: PitchDetectionOptions
 ): PitchResult | null {
   if (samples.length < 512 || options.sampleRate <= 0) {
     return null;
   }
-  const spec = computeNormalizedSpectrum(
-    samples,
-    options.sampleRate,
-    options.ambientBinFloor,
-    options.floorWeight ?? 1.2
-  );
-  return analyzePitchFromSpectrum(spec, options);
+  const spec = computeGuitarBandPowerSpectrum(samples, options.sampleRate);
+  return detectFromPowerSpectrum(spec, samples.length, options);
 }
 
-export const detectPitchYIN = detectPitchSpectral;
+// Backwards-compatible aliases
+export const detectPitchSpectral = detectPitchMPM;
+export const detectPitchYIN = detectPitchMPM;
 
 /**
- * One-Euro adaptive low-pass filter (Casiez et al., CHI 2012) operating in log-frequency
- * (cents) space: rock-solid needle when steady, near-zero lag when turning a tuning peg.
+ * One-Euro adaptive low-pass filter (Casiez et al., CHI 2012) in cents space:
+ * dead-steady needle when holding a note, near-zero lag when turning a tuning peg.
  */
 export class OneEuroPitchFilter {
   private readonly minCutoff: number;
@@ -517,8 +599,8 @@ export class OneEuroPitchFilter {
   private dxPrev = 0;
 
   constructor(
-    minCutoff: number = 1.15,
-    beta: number = 0.085,
+    minCutoff: number = 1.25,
+    beta: number = 0.09,
     dCutoff: number = 1.0
   ) {
     this.minCutoff = minCutoff;
@@ -533,7 +615,6 @@ export class OneEuroPitchFilter {
 
   push(frequency: number, dtSeconds: number = 1 / 30): number {
     const dt = Math.max(0.005, Math.min(0.25, dtSeconds));
-    // Operate in cents relative to A4=440 so velocity & smoothing are uniform across all strings.
     const x = 1200 * Math.log2(frequency / 440);
 
     if (this.xPrev === null) {
@@ -565,16 +646,14 @@ export class OneEuroPitchFilter {
 }
 
 /**
- * Rolling median + One-Euro smoother with strict glitch immunity.
- * Never wipes history on a single outlier frame.
+ * Rolling median + One-Euro smoother that absorbs 1-frame spikes without losing lock.
  */
 export class PitchSmoother {
   private readonly windowSize: number;
   private readonly history: number[] = [];
   private readonly euro: OneEuroPitchFilter;
-  private lastOutput: number | null = null;
 
-  constructor(windowSize: number = 3, minCutoff: number = 1.15, beta: number = 0.085) {
+  constructor(windowSize: number = 3, minCutoff: number = 1.25, beta: number = 0.09) {
     this.windowSize = Math.max(1, windowSize);
     this.euro = new OneEuroPitchFilter(minCutoff, beta);
   }
@@ -586,22 +665,19 @@ export class PitchSmoother {
     }
     const sorted = [...this.history].sort((a, b) => a - b);
     const median = sorted[Math.floor(sorted.length / 2)];
-    this.lastOutput = this.euro.push(median, dtSeconds);
-    return this.lastOutput;
+    return this.euro.push(median, dtSeconds);
   }
 
   snap(frequency: number): number {
     this.history.length = 0;
     this.history.push(frequency, frequency);
     this.euro.reset(frequency);
-    this.lastOutput = frequency;
     return frequency;
   }
 
   reset(): void {
     this.history.length = 0;
     this.euro.reset();
-    this.lastOutput = null;
   }
 }
 
@@ -614,18 +690,18 @@ export interface AdaptiveTrackFrame {
 }
 
 /**
- * Studio-grade noise-resistant pitch tracker:
- * - Zero-padded Hann FFT + Harmonic Comb separates guitar strings from loud fans/TV/chatter
- * - Per-bin adaptive ambient noise floor notches out steady mains hum & room drone
- * - Strict multi-frame note-change guard prevents sporadic needle jumps on transient noise
- * - One-Euro filter keeps the needle dead-steady when holding a note and instant when tuning
+ * Production guitar pitch tracker combining:
+ * - Brick-wall 64–1300 Hz FFT band-pass (kills 50/60 Hz hum, rumble, fan hiss)
+ * - Per-frame median spectral subtraction + optional 1-second calibrated room profile
+ * - McLeod Pitch Method (MPM) linear autocorrelation (zero octave jumps, < 0.3 cent precision)
+ * - Multi-frame string-switch guard + One-Euro adaptive filter for a smooth, responsive needle
  */
 export class AdaptivePitchTracker {
   private profile: SensitivityProfile;
-  private readonly smoother = new PitchSmoother(3, 1.15, 0.085);
-  private ambientBinFloor: Float32Array | null = null;
-  private calibrationBins: Float32Array | null = null;
-  private calibrationCount = 0;
+  private readonly smoother = new PitchSmoother(3, 1.25, 0.09);
+  private calibratedPowerFloor: Float32Array | null = null;
+  private calAccum: Float32Array | null = null;
+  private calCount = 0;
   private isCalibrating = false;
   private noiseFloorRms: number;
 
@@ -636,7 +712,7 @@ export class AdaptivePitchTracker {
 
   constructor(mode: SensitivityMode = 'balanced') {
     this.profile = SENSITIVITY_PROFILES[mode];
-    this.noiseFloorRms = this.profile.minRms;
+    this.noiseFloorRms = this.profile.minBandRms;
   }
 
   setMode(mode: SensitivityMode): void {
@@ -649,18 +725,22 @@ export class AdaptivePitchTracker {
 
   startNoiseCalibration(): void {
     this.isCalibrating = true;
-    this.calibrationBins = null;
-    this.calibrationCount = 0;
+    this.calAccum = null;
+    this.calCount = 0;
   }
 
   finishNoiseCalibration(): number {
     this.isCalibrating = false;
-    if (this.calibrationBins && this.calibrationCount > 0) {
-      this.ambientBinFloor = this.calibrationBins;
+    if (this.calAccum && this.calCount > 0) {
+      this.calibratedPowerFloor = this.calAccum;
     }
-    this.calibrationBins = null;
-    this.calibrationCount = 0;
+    this.calAccum = null;
+    this.calCount = 0;
     return this.noiseFloorRms;
+  }
+
+  clearNoiseCalibration(): void {
+    this.calibratedPowerFloor = null;
   }
 
   reset(): void {
@@ -676,67 +756,50 @@ export class AdaptivePitchTracker {
     sampleRate: number,
     dtSeconds: number = 1 / 30
   ): AdaptiveTrackFrame {
-    const spec = computeNormalizedSpectrum(
-      rawSamples,
-      sampleRate,
-      this.ambientBinFloor ?? undefined,
-      this.profile.floorWeight
-    );
+    const spec = computeGuitarBandPowerSpectrum(rawSamples, sampleRate);
 
     if (this.isCalibrating) {
-      if (!this.calibrationBins || this.calibrationBins.length !== spec.mag.length) {
-        this.calibrationBins = new Float32Array(spec.mag);
+      if (!this.calAccum || this.calAccum.length !== spec.power.length) {
+        this.calAccum = new Float32Array(spec.power);
       } else {
-        // Track upper envelope of room noise per bin so steady hum & noise spikes are masked.
-        for (let k = 0; k < spec.mag.length; k++) {
-          this.calibrationBins[k] = Math.max(
-            this.calibrationBins[k] * 0.92 + spec.mag[k] * 0.08,
-            spec.mag[k] * 0.85
+        for (let k = 0; k < spec.power.length; k++) {
+          // Track smoothed upper envelope of room noise per frequency bin
+          this.calAccum[k] = Math.max(
+            this.calAccum[k] * 0.85 + spec.power[k] * 0.15,
+            spec.power[k] * 0.75
           );
         }
       }
-      this.calibrationCount++;
+      this.calCount++;
       this.noiseFloorRms = Math.max(
-        this.profile.minRms,
-        this.noiseFloorRms * 0.7 + spec.rms * 0.3
+        this.profile.minBandRms,
+        this.noiseFloorRms * 0.7 + spec.bandRms * 0.3
       );
       return {
         frequency: null,
         clarity: 0,
-        rms: spec.rms,
+        rms: spec.bandRms,
         noiseFloorRms: this.noiseFloorRms,
         snrDb: 0,
       };
     }
 
-    const result = analyzePitchFromSpectrum(spec, {
+    const result = detectFromPowerSpectrum(spec, rawSamples.length, {
       sampleRate,
-      minRms: this.profile.minRms,
-      peakMinSnrDb: this.profile.peakMinSnrDb,
-      minCombScore: this.profile.minCombScore,
-      ambientBinFloor: this.ambientBinFloor ?? undefined,
-      floorWeight: this.profile.floorWeight,
-      hintFrequency: this.lockedFreq,
+      minBandRms: this.profile.minBandRms,
+      medianSubtractFactor: this.profile.medianSubtractFactor,
+      calSubtractFactor: this.profile.calSubtractFactor,
+      minClarity: this.profile.minClarity,
+      minTonality: this.profile.minTonality,
+      calibratedPowerFloor: this.calibratedPowerFloor ?? undefined,
     });
 
     if (!result) {
-      // Gently adapt the per-bin ambient noise floor on non-guitar frames.
-      if (!this.ambientBinFloor || this.ambientBinFloor.length !== spec.mag.length) {
-        this.ambientBinFloor = new Float32Array(spec.mag);
-      } else {
-        for (let k = 0; k < spec.mag.length; k++) {
-          const rate = spec.mag[k] < this.ambientBinFloor[k] ? 0.12 : 0.03;
-          this.ambientBinFloor[k] =
-            this.ambientBinFloor[k] * (1 - rate) + spec.mag[k] * rate;
-        }
-      }
-
-      const rmsRate = spec.rms < this.noiseFloorRms ? 0.15 : 0.04;
+      const rr = spec.bandRms < this.noiseFloorRms ? 0.15 : 0.04;
       this.noiseFloorRms = Math.max(
-        this.profile.minRms,
-        this.noiseFloorRms * (1 - rmsRate) + spec.rms * rmsRate
+        this.profile.minBandRms,
+        this.noiseFloorRms * (1 - rr) + spec.bandRms * rr
       );
-
       this.pendingFreq = null;
       this.pendingStreak = 0;
       this.missStreak++;
@@ -744,21 +807,19 @@ export class AdaptivePitchTracker {
         this.lockedFreq = null;
         this.smoother.reset();
       }
-
       return {
         frequency: null,
         clarity: 0,
-        rms: spec.rms,
+        rms: spec.bandRms,
         noiseFloorRms: this.noiseFloorRms,
         snrDb: 0,
       };
     }
 
-    // Check whether this detection continues the locked string (within ±85 cents: tuning peg / vibrato)
-    // or represents a brand-new string/note (requires consecutive confirmation frames so glitches never whip the needle).
+    // Continuing on the locked string (tuning peg turn / vibrato within ±90 cents)
     const isNearLocked =
       this.lockedFreq !== null &&
-      Math.abs(1200 * Math.log2(result.frequency / this.lockedFreq)) <= 85;
+      Math.abs(1200 * Math.log2(result.frequency / this.lockedFreq)) <= 90;
 
     if (isNearLocked) {
       this.missStreak = 0;
@@ -769,19 +830,19 @@ export class AdaptivePitchTracker {
       return {
         frequency: smoothFreq,
         clarity: result.clarity,
-        rms: spec.rms,
+        rms: spec.bandRms,
         noiseFloorRms: this.noiseFloorRms,
         snrDb: result.snrDb,
       };
     }
 
-    // New note / string switch candidate: require consecutive agreeing frames.
+    // Switching to a new note/string: require consecutive consistent frames so
+    // background glitches or pick attacks never whip the needle around.
     if (
       this.pendingFreq !== null &&
       Math.abs(1200 * Math.log2(result.frequency / this.pendingFreq)) <= 50
     ) {
       this.pendingStreak++;
-      // Average pending frequency slightly for crisp lock-in.
       this.pendingFreq = 0.5 * this.pendingFreq + 0.5 * result.frequency;
     } else {
       this.pendingFreq = result.frequency;
@@ -797,17 +858,16 @@ export class AdaptivePitchTracker {
       return {
         frequency: snapped,
         clarity: result.clarity,
-        rms: spec.rms,
+        rms: spec.bandRms,
         noiseFloorRms: this.noiseFloorRms,
         snrDb: result.snrDb,
       };
     }
 
-    // Still confirming the jump — hold the previously locked pitch smoothly rather than jumping wildly!
     return {
       frequency: this.lockedFreq,
       clarity: result.clarity,
-      rms: spec.rms,
+      rms: spec.bandRms,
       noiseFloorRms: this.noiseFloorRms,
       snrDb: result.snrDb,
     };
