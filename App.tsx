@@ -9,6 +9,7 @@ import {
   GuidedTunerState,
   TunerFlowMode,
   createInitialGuidedState,
+  findGuidedSwitchTarget,
   selectGuidedStringManually,
   stepGuidedTuner,
 } from './src/audio/guidedTuner';
@@ -59,6 +60,34 @@ function TunerScreen() {
   const lastFreeHapticKeyRef = useRef<string | null>(null);
   const toneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const isGuidedActive = flowMode === 'guided' && !tuning.isChromatic && tuning.strings.length > 0;
+
+  const currentGuidedString = useMemo(
+    () =>
+      tuning.strings.find((s) => s.stringNumber === guidedState.currentStringNumber) ??
+      tuning.strings[0] ??
+      null,
+    [tuning.strings, guidedState.currentStringNumber]
+  );
+
+  const freeLockedString = useMemo(
+    () => tuning.strings.find((s) => s.stringNumber === freeLockedStringNumber) ?? null,
+    [tuning.strings, freeLockedStringNumber]
+  );
+
+  // Target-Band Focus (#4): narrow MPM lag search to ±4.5 semitones around the target string
+  // while tuning a string before green lock (or when a string is manually locked in Free mode).
+  // Once green lock is earned in Guided mode (readyToAdvance = true), opens full range so playing the next string advances smoothly.
+  const focusTargetHz = useMemo(() => {
+    if (isGuidedActive && currentGuidedString && !guidedState.readyToAdvance) {
+      return midiToFrequency(currentGuidedString.midi, a4Hz);
+    }
+    if (!isGuidedActive && freeLockedString) {
+      return midiToFrequency(freeLockedString.midi, a4Hz);
+    }
+    return null;
+  }, [isGuidedActive, currentGuidedString, guidedState.readyToAdvance, freeLockedString, a4Hz]);
+
   const {
     isListening,
     isCalibratingNoise,
@@ -71,9 +100,7 @@ function TunerScreen() {
     stop,
     calibrateRoomNoise,
     openSettings,
-  } = usePitchDetector(true, sensitivity);
-
-  const isGuidedActive = flowMode === 'guided' && !tuning.isChromatic && tuning.strings.length > 0;
+  } = usePitchDetector(true, sensitivity, focusTargetHz);
 
   // Step Guided state machine on every pitch update.
   useEffect(() => {
@@ -98,37 +125,61 @@ function TunerScreen() {
     }
   }, [frequency, isGuidedActive, tuning.strings, a4Hz]);
 
-  const freeLockedString = useMemo(
-    () => tuning.strings.find((s) => s.stringNumber === freeLockedStringNumber) ?? null,
-    [tuning.strings, freeLockedStringNumber]
-  );
-
   // Derive gauge reading for either Guided or Free/Chromatic mode.
   const reading = useMemo(() => {
-    if (isGuidedActive) {
-      const currentString =
-        tuning.strings.find((s) => s.stringNumber === guidedState.currentStringNumber) ??
-        tuning.strings[0];
-      const targetFrequency = midiToFrequency(currentString.midi, a4Hz);
+    if (isGuidedActive && currentGuidedString) {
+      const targetFrequency = midiToFrequency(currentGuidedString.midi, a4Hz);
       if (frequency === null) {
         return {
-          noteName: currentString.label,
-          octave: currentString.octave,
+          noteName: currentGuidedString.label,
+          octave: currentGuidedString.octave,
           cents: 0,
+          displayFrequency: null as number | null,
           targetFrequency,
-          activeStringNumber: currentString.stringNumber,
+          activeStringNumber: currentGuidedString.stringNumber,
           hasLivePitch: false,
           idlePrompt: guidedState.readyToAdvance
-            ? `STRING ${currentString.stringNumber} TUNED ✓ • PLAY NEXT`
-            : `PLUCK STRING ${currentString.stringNumber} (${currentString.label})`,
+            ? `STRING ${currentGuidedString.stringNumber} TUNED ✓ • PLAY NEXT`
+            : `PLUCK STRING ${currentGuidedString.stringNumber} (${currentGuidedString.label})`,
         };
       }
+
+      // Hold Steady During Switch Confirmation (#3): never slam the needle to ±1200¢ while
+      // waiting 260ms to confirm whether an out-of-range frequency is a deliberate string change.
+      const isConfirmingSwitch =
+        guidedState.switchCandidateString !== null ||
+        (guidedState.readyToAdvance &&
+          findGuidedSwitchTarget(
+            frequency,
+            currentGuidedString,
+            tuning.strings,
+            guidedState.tunedStrings,
+            a4Hz
+          ) !== null);
+
+      if (isConfirmingSwitch) {
+        return {
+          noteName: currentGuidedString.label,
+          octave: currentGuidedString.octave,
+          cents: guidedState.lastGoodCents,
+          displayFrequency: guidedState.lastGoodFrequency,
+          targetFrequency,
+          activeStringNumber: currentGuidedString.stringNumber,
+          hasLivePitch: guidedState.lastGoodFrequency !== null,
+          idlePrompt:
+            guidedState.lastGoodFrequency === null
+              ? `STRING ${currentGuidedString.stringNumber} TUNED ✓ • PLAY NEXT`
+              : undefined,
+        };
+      }
+
       return {
-        noteName: currentString.label,
-        octave: currentString.octave,
+        noteName: currentGuidedString.label,
+        octave: currentGuidedString.octave,
         cents: centsBetween(frequency, targetFrequency),
+        displayFrequency: frequency,
         targetFrequency,
-        activeStringNumber: currentString.stringNumber,
+        activeStringNumber: currentGuidedString.stringNumber,
         hasLivePitch: true,
         idlePrompt: undefined,
       };
@@ -141,6 +192,7 @@ function TunerScreen() {
           noteName: freeLockedString.label,
           octave: freeLockedString.octave,
           cents: 0,
+          displayFrequency: null as number | null,
           targetFrequency: midiToFrequency(freeLockedString.midi, a4Hz),
           activeStringNumber: freeLockedString.stringNumber,
           hasLivePitch: false,
@@ -151,6 +203,7 @@ function TunerScreen() {
         noteName: null,
         octave: null,
         cents: 0,
+        displayFrequency: null as number | null,
         targetFrequency: null,
         activeStringNumber: null,
         hasLivePitch: false,
@@ -164,6 +217,7 @@ function TunerScreen() {
         noteName: freeLockedString.label,
         octave: freeLockedString.octave,
         cents: centsBetween(frequency, targetFrequency),
+        displayFrequency: frequency,
         targetFrequency,
         activeStringNumber: freeLockedString.stringNumber,
         hasLivePitch: true,
@@ -178,6 +232,7 @@ function TunerScreen() {
           noteName: nearest.string.label,
           octave: nearest.string.octave,
           cents: nearest.cents,
+          displayFrequency: frequency,
           targetFrequency: nearest.targetFrequency,
           activeStringNumber: nearest.string.stringNumber,
           hasLivePitch: true,
@@ -191,12 +246,13 @@ function TunerScreen() {
       noteName: chromatic.noteName,
       octave: chromatic.octave,
       cents: chromatic.cents,
+      displayFrequency: frequency,
       targetFrequency: chromatic.targetFrequency,
       activeStringNumber: null,
       hasLivePitch: true,
       idlePrompt: undefined,
     };
-  }, [isGuidedActive, tuning, guidedState, frequency, a4Hz, freeLockedString]);
+  }, [isGuidedActive, currentGuidedString, tuning, guidedState, frequency, a4Hz, freeLockedString]);
 
   // Free-mode green lock & haptic tracking.
   useEffect(() => {
@@ -421,7 +477,7 @@ function TunerScreen() {
             noteName={reading.noteName}
             octave={reading.octave}
             cents={reading.cents}
-            frequency={reading.hasLivePitch ? frequency : null}
+            frequency={reading.hasLivePitch ? reading.displayFrequency : null}
             targetFrequency={reading.targetFrequency}
             isListening={isListening}
             isLockedInTune={isGuidedActive ? guidedState.isLockedInTune : freeLockedInTune}

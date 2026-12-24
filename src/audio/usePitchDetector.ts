@@ -45,7 +45,8 @@ function getRecorder(): AudioRecorder {
 
 export function usePitchDetector(
   autoStart: boolean = true,
-  sensitivity: SensitivityMode = 'balanced'
+  sensitivity: SensitivityMode = 'balanced',
+  focusTargetHz: number | null = null
 ): LivePitchState {
   const [isListening, setIsListening] = useState(false);
   const [isCalibratingNoise, setIsCalibratingNoise] = useState(false);
@@ -59,6 +60,8 @@ export function usePitchDetector(
 
   const ringBufferRef = useRef(new AudioRingBuffer(ANALYSIS_WINDOW));
   const trackerRef = useRef(new AdaptivePitchTracker(sensitivity));
+  const focusTargetHzRef = useRef<number | null>(focusTargetHz);
+  focusTargetHzRef.current = focusTargetHz;
   const lastValidPitchTimeRef = useRef<number>(0);
   const lastFrameTimeRef = useRef<number>(0);
   const wantListeningRef = useRef<boolean>(autoStart);
@@ -89,7 +92,12 @@ export function usePitchDetector(
     lastFrameTimeRef.current = now;
 
     const windowSamples = ring.snapshot();
-    const frame = trackerRef.current.process(windowSamples, sampleRate, dtSeconds);
+    const frame = trackerRef.current.process(
+      windowSamples,
+      sampleRate,
+      dtSeconds,
+      focusTargetHzRef.current
+    );
 
     setRms(frame.rms);
     setNoiseFloorRms(frame.noiseFloorRms);

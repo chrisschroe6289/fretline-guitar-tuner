@@ -309,3 +309,84 @@ test('OneEuroPitchFilter dampens micro-jitter, helpers & AudioRingBuffer work ac
   ring.push(new Float32Array([5, 6]));
   assert.deepEqual(Array.from(ring.snapshot()), [3, 4, 5, 6]);
 });
+
+test('Target-Band Focus (#4) blocks sympathetic low-E rumble (78.2 Hz) and 2nd-harmonic dives while tracking G3 accurately', () => {
+  const sampleRate = 48000;
+  const g3Hz = 196.0;
+
+  // Sympathetic low-E / body resonance at 78.2 Hz must be rejected when focusing on G3 (196 Hz).
+  const rumble78 = synthesizeRealGuitar(78.2, sampleRate, 4096, 0.015, true);
+  const blocked = detectPitchMPM(rumble78, { sampleRate, focusTargetHz: g3Hz });
+  assert.equal(blocked, null, '78.2 Hz rumble should be rejected when focusTargetHz = 196 Hz');
+
+  // Even a pure 2nd harmonic (392 Hz) on a dying G3 tail stays locked on G3's fundamental (196 Hz) rather than diving to +1200¢!
+  const harmonic392 = synthesizeRealGuitar(392.0, sampleRate, 4096, 0.012, false);
+  const lockedFromHarmonic = detectPitchMPM(harmonic392, { sampleRate, focusTargetHz: g3Hz });
+  assert.ok(lockedFromHarmonic !== null);
+  assert.ok(
+    Math.abs(centsBetween(lockedFromHarmonic.frequency, g3Hz)) < 3.0,
+    `Expected ~196 Hz, got ${lockedFromHarmonic.frequency.toFixed(2)} Hz`
+  );
+
+  // A genuinely detuned G3 (-3 semitones flat = ~164.8 Hz) is still tracked accurately within ±4.5 semitones.
+  const flatG3 = g3Hz * Math.pow(2, -3 / 12);
+  const flatG3Pcm = synthesizeRealGuitar(flatG3, sampleRate, 4096, 0.02, false);
+  const detectedFlat = detectPitchMPM(flatG3Pcm, { sampleRate, focusTargetHz: g3Hz });
+  assert.ok(detectedFlat !== null);
+  assert.ok(
+    Math.abs(centsBetween(detectedFlat.frequency, flatG3)) < 2.5,
+    `Detuned G3 off by ${centsBetween(detectedFlat.frequency, flatG3).toFixed(2)}¢`
+  );
+});
+
+test('Decay-Safe Jump & Octave Guard (#2) blocks tail-end 78.2 Hz and 392 Hz dives while switching cleanly on a fresh B3 pluck', () => {
+  const sampleRate = 48000;
+  const g3Hz = 196.0;
+  const b3Hz = 246.94;
+  const tracker = new AdaptivePitchTracker('studio');
+
+  // 1. Pluck G3 strongly and let it decay smoothly over 22 frames (0.030 -> 0.008)
+  for (let i = 0; i < 22; i++) {
+    const gain = 0.03 * Math.pow(0.008 / 0.03, i / 21);
+    const frame = tracker.process(synthesizeRealGuitar(g3Hz, sampleRate, 4096, gain), sampleRate, 1 / 30);
+    if (i >= 2) {
+      assert.ok(frame.frequency !== null);
+      assert.ok(Math.abs(centsBetween(frame.frequency, g3Hz)) < 3.0);
+    }
+  }
+
+  // 2. Dying tail dives to 2nd harmonic (392 Hz) at lower/equal RMS — must NEVER snap to 392 Hz!
+  for (let i = 0; i < 8; i++) {
+    const gain = 0.0075 - i * 0.0004;
+    const frame = tracker.process(synthesizeRealGuitar(392.0, sampleRate, 4096, gain), sampleRate, 1 / 30);
+    if (frame.frequency !== null) {
+      assert.ok(
+        Math.abs(centsBetween(frame.frequency, g3Hz)) < 5.0,
+        `Tracker snapped to 2nd harmonic tail (${frame.frequency.toFixed(1)} Hz)`
+      );
+    }
+  }
+
+  // 3. Dying tail shifts to sympathetic 78.2 Hz body rumble at low RMS — must NEVER snap to 78.2 Hz!
+  for (let i = 0; i < 8; i++) {
+    const frame = tracker.process(synthesizeRealGuitar(78.2, sampleRate, 4096, 0.0045, true), sampleRate, 1 / 30);
+    if (frame.frequency !== null) {
+      assert.ok(
+        Math.abs(centsBetween(frame.frequency, g3Hz)) < 5.0,
+        `Tracker snapped to 78.2 Hz sympathetic tail (${frame.frequency.toFixed(1)} Hz)`
+      );
+    }
+  }
+
+  // 4. Player deliberately plucks the next string (B3 = 246.94 Hz, fresh louder attack) — switches cleanly!
+  let switchedFreq: number | null = null;
+  for (let i = 0; i < 4; i++) {
+    const frame = tracker.process(synthesizeRealGuitar(b3Hz, sampleRate, 4096, 0.032), sampleRate, 1 / 30);
+    switchedFreq = frame.frequency;
+  }
+  assert.ok(switchedFreq !== null, 'Fresh B3 pluck should lock cleanly');
+  assert.ok(
+    Math.abs(centsBetween(switchedFreq, b3Hz)) < 3.0,
+    `Expected clean switch to B3 (246.94 Hz), got ${switchedFreq.toFixed(2)} Hz`
+  );
+});

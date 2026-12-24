@@ -25,6 +25,8 @@ export interface GuidedTunerState {
   inTuneSinceMs: number | null;
   switchCandidateString: number | null;
   switchCandidateSinceMs: number | null;
+  lastGoodCents: number;
+  lastGoodFrequency: number | null;
 }
 
 export interface GuidedStepOutput {
@@ -32,6 +34,7 @@ export interface GuidedStepOutput {
   activeString: GuitarString;
   targetFrequency: number;
   cents: number;
+  displayFrequency: number | null;
   hasLivePitch: boolean;
   justLockedInTune: boolean;
   justSwitchedString: boolean;
@@ -47,6 +50,8 @@ export function createInitialGuidedState(strings: GuitarString[]): GuidedTunerSt
     inTuneSinceMs: null,
     switchCandidateString: null,
     switchCandidateSinceMs: null,
+    lastGoodCents: 0,
+    lastGoodFrequency: null,
   };
 }
 
@@ -66,10 +71,12 @@ export function selectGuidedStringManually(
     inTuneSinceMs: null,
     switchCandidateString: null,
     switchCandidateSinceMs: null,
+    lastGoodCents: 0,
+    lastGoodFrequency: null,
   };
 }
 
-function findSwitchTarget(
+export function findGuidedSwitchTarget(
   frequency: number,
   currentString: GuitarString,
   strings: GuitarString[],
@@ -120,6 +127,8 @@ function findSwitchTarget(
  * 2. After holding within ±3 cents for 0.5s, marks the string tuned and unlocks progression,
  *    while continuing to display & read the current string for any further fine-tuning.
  * 3. Only moves to another string when a clear, sustained (~260ms) note from a different string is played.
+ *    During the 260ms confirmation window, holds the needle steady on the current string's last reading
+ *    so transient blips or tail-end resonances never whip the gauge to ±1200¢.
  */
 export function stepGuidedTuner(
   prev: GuidedTunerState,
@@ -139,12 +148,15 @@ export function stepGuidedTuner(
       inTuneSinceMs: null,
       switchCandidateString: null,
       switchCandidateSinceMs: null,
+      lastGoodCents: 0,
+      lastGoodFrequency: null,
     };
     return {
       state: nextState,
       activeString: currentString,
       targetFrequency: currentTarget,
       cents: 0,
+      displayFrequency: null,
       hasLivePitch: false,
       justLockedInTune: false,
       justSwitchedString: false,
@@ -154,7 +166,7 @@ export function stepGuidedTuner(
   // If the current string has already earned its 0.5s green indicator, check if the player
   // has clearly moved to another string.
   if (prev.readyToAdvance) {
-    const other = findSwitchTarget(frequency, currentString, strings, prev.tunedStrings, a4Hz);
+    const other = findGuidedSwitchTarget(frequency, currentString, strings, prev.tunedStrings, a4Hz);
     if (other) {
       if (prev.switchCandidateString === other.stringNumber && prev.switchCandidateSinceMs !== null) {
         if (nowMs - prev.switchCandidateSinceMs >= GUIDED_SWITCH_CONFIRM_MS) {
@@ -168,43 +180,48 @@ export function stepGuidedTuner(
             inTuneSinceMs: Math.abs(newCents) <= GUIDED_IN_TUNE_CENTS ? nowMs : null,
             switchCandidateString: null,
             switchCandidateSinceMs: null,
+            lastGoodCents: newCents,
+            lastGoodFrequency: frequency,
           };
           return {
             state: nextState,
             activeString: other,
             targetFrequency: newTarget,
             cents: newCents,
+            displayFrequency: frequency,
             hasLivePitch: true,
             justLockedInTune: false,
             justSwitchedString: true,
           };
         }
 
-        // Still confirming the deliberate switch — keep reading current string without flickering.
+        // Still confirming the deliberate switch — hold the needle steady on the current string's
+        // last clean reading instead of slamming the gauge with the out-of-range candidate pitch.
         return {
-          state: { ...prev, inTuneSinceMs: null, isLockedInTune: false },
+          state: { ...prev, inTuneSinceMs: null },
           activeString: currentString,
           targetFrequency: currentTarget,
-          cents: centsBetween(frequency, currentTarget),
-          hasLivePitch: true,
+          cents: prev.lastGoodCents,
+          displayFrequency: prev.lastGoodFrequency,
+          hasLivePitch: prev.lastGoodFrequency !== null,
           justLockedInTune: false,
           justSwitchedString: false,
         };
       }
 
-      // First frame of a potential switch to `other`.
+      // First frame of a potential switch to `other` — hold steady while confirming.
       return {
         state: {
           ...prev,
           inTuneSinceMs: null,
-          isLockedInTune: false,
           switchCandidateString: other.stringNumber,
           switchCandidateSinceMs: nowMs,
         },
         activeString: currentString,
         targetFrequency: currentTarget,
-        cents: centsBetween(frequency, currentTarget),
-        hasLivePitch: true,
+        cents: prev.lastGoodCents,
+        displayFrequency: prev.lastGoodFrequency,
+        hasLivePitch: prev.lastGoodFrequency !== null,
         justLockedInTune: false,
         justSwitchedString: false,
       };
@@ -248,6 +265,8 @@ export function stepGuidedTuner(
     inTuneSinceMs,
     switchCandidateString: null,
     switchCandidateSinceMs: null,
+    lastGoodCents: cents,
+    lastGoodFrequency: frequency,
   };
 
   return {
@@ -255,6 +274,7 @@ export function stepGuidedTuner(
     activeString: currentString,
     targetFrequency: currentTarget,
     cents,
+    displayFrequency: frequency,
     hasLivePitch: true,
     justLockedInTune,
     justSwitchedString: false,

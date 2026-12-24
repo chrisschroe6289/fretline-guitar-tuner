@@ -543,7 +543,7 @@
     <header class="topbar">
       <div>
         <div class="brand">FRETLINE</div>
-        <div class="subtitle">MPM DENOISED TUNER v3.3</div>
+        <div class="subtitle">MPM DENOISED TUNER v3.4</div>
       </div>
       <button id="micBtn" class="mic-btn" type="button">
         <span class="mic-dot"></span>
@@ -834,7 +834,7 @@
       };
     }
 
-    function detectMPMFromSpec(spec, n, sr, profile, calFloor) {
+    function detectMPMFromSpec(spec, n, sr, profile, calFloor, focusTargetHz = null) {
       if (spec.bandRms < profile.minBandRms) return null;
       const { power, fftSize, binHz, bandStartBin, bandEndBin, lowMed, midMed, highMed } = spec;
       const re = new Float32Array(fftSize), im = new Float32Array(fftSize);
@@ -863,43 +863,54 @@
       const r0 = re[0];
       if (r0 <= 0) return null;
 
-      const minTau = Math.max(2, Math.floor(sr / 1050));
-      const maxTau = Math.min(Math.floor(n * 0.55), Math.ceil(sr / 64));
-      if (maxTau <= minTau + 2) return null;
+      const fullMinTau = Math.max(2, Math.floor(sr / 1050));
+      const fullMaxTau = Math.min(Math.floor(n * 0.55), Math.ceil(sr / 64));
+      if (fullMaxTau <= fullMinTau + 2) return null;
+
+      const hasFocus = focusTargetHz !== null && focusTargetHz > 0;
+      const effMinFreq = hasFocus ? Math.max(64, focusTargetHz * Math.pow(2, -4.5 / 12)) : 64;
+      const effMaxFreq = hasFocus ? Math.min(1050, focusTargetHz * Math.pow(2, 4.5 / 12)) : 1050;
+      const focusMinTau = Math.max(fullMinTau, Math.floor(sr / effMaxFreq));
+      const focusMaxTau = Math.min(fullMaxTau, Math.ceil(sr / effMinFreq));
+      if (focusMaxTau <= focusMinTau + 2) return null;
 
       const { autoNorm } = getHannData(n);
-      const nsdf = new Float32Array(maxTau + 2);
-      for (let tau = 0; tau <= maxTau + 1; tau++) nsdf[tau] = re[tau] / (r0 * autoNorm[tau]);
+      const nsdf = new Float32Array(fullMaxTau + 2);
+      for (let tau = 0; tau <= fullMaxTau + 1; tau++) nsdf[tau] = re[tau] / (r0 * autoNorm[tau]);
 
       let startTau = 1;
-      while (startTau < maxTau && nsdf[startTau] > 0) startTau++;
-      startTau = Math.max(startTau, minTau);
+      while (startTau < fullMaxTau && nsdf[startTau] > 0) startTau++;
+      startTau = Math.max(startTau, fullMinTau);
 
       const keyMaxima = [];
       let inPos = false, bTau = -1, bVal = -Infinity;
-      for (let tau = startTau; tau <= maxTau; tau++) {
+      for (let tau = startTau; tau <= fullMaxTau; tau++) {
         const v = nsdf[tau];
         if (v > 0) {
           if (!inPos) { inPos = true; bTau = tau; bVal = v; }
           else if (v > bVal) { bVal = v; bTau = tau; }
         } else if (inPos) {
-          if (bTau >= minTau) keyMaxima.push({ tau: bTau, val: bVal });
+          if (bTau >= fullMinTau) keyMaxima.push({ tau: bTau, val: bVal });
           inPos = false; bTau = -1; bVal = -Infinity;
         }
       }
-      if (inPos && bTau >= minTau) keyMaxima.push({ tau: bTau, val: bVal });
+      if (inPos && bTau >= fullMinTau) keyMaxima.push({ tau: bTau, val: bVal });
       if (keyMaxima.length === 0) return null;
 
       let gMax = 0;
       for (const km of keyMaxima) if (km.val > gMax) gMax = km.val;
       if (gMax < profile.minClarity) return null;
 
-      const pickThresh = gMax * 0.80;
-      let chosen = keyMaxima[0];
-      for (const km of keyMaxima) { if (km.val >= pickThresh) { chosen = km; break; } }
+      const pickThresh = Math.max(profile.minClarity, gMax * 0.80);
+      let chosen = null;
+      for (const km of keyMaxima) {
+        if (km.tau < focusMinTau || km.tau > focusMaxTau) continue;
+        if (km.val >= pickThresh) { chosen = km; break; }
+      }
+      if (!chosen) return null;
 
       let refTau = chosen.tau;
-      if (chosen.tau > 1 && chosen.tau <= maxTau) {
+      if (chosen.tau > 1 && chosen.tau <= fullMaxTau) {
         const y0 = nsdf[chosen.tau - 1], y1 = nsdf[chosen.tau], y2 = nsdf[chosen.tau + 1];
         const denom = 2 * (2 * y1 - y2 - y0);
         if (Math.abs(denom) > 1e-12) {
@@ -909,7 +920,7 @@
       }
 
       const freq = sr / refTau;
-      if (!Number.isFinite(freq) || freq < 64 || freq > 1050) return null;
+      if (!Number.isFinite(freq) || freq < effMinFreq || freq > effMaxFreq) return null;
       return { frequency: freq, clarity: Math.min(1, chosen.val) };
     }
 
@@ -954,7 +965,11 @@
         this.lockedFreq = null;
         this.pendingFreq = null;
         this.pendingStreak = 0;
-        this.missStreak = 0;
+        this.silenceStreak = 0;
+        this.tailRejectStreak = 0;
+        this.prevRms = 0;
+        this.minRmsSincePeak = 0;
+        this.freshPluckFrames = 0;
       }
       setMode(mode) { this.profile = PROFILES[mode]; }
       startCalibration() { this.calibrating = true; this.calAccum = null; this.calCount = 0; }
@@ -967,7 +982,8 @@
       reset() {
         this.medHistory = []; this.euro.reset();
         this.lockedFreq = null; this.pendingFreq = null;
-        this.pendingStreak = 0; this.missStreak = 0;
+        this.pendingStreak = 0; this.silenceStreak = 0; this.tailRejectStreak = 0;
+        this.prevRms = 0; this.minRmsSincePeak = 0; this.freshPluckFrames = 0;
       }
       pushSmooth(freq, dt) {
         this.medHistory.push(freq);
@@ -980,7 +996,7 @@
         this.euro.reset(freq);
         return freq;
       }
-      process(rawSamples, sr, dt) {
+      process(rawSamples, sr, dt, focusTargetHz = null) {
         const spec = computeGuitarBandPower(rawSamples, sr);
         if (this.calibrating) {
           if (!this.calAccum || this.calAccum.length !== spec.power.length) {
@@ -995,21 +1011,57 @@
           return { frequency: null, clarity: 0, rms: spec.bandRms, noiseFloorRms: this.noiseFloorRms };
         }
 
-        const res = detectMPMFromSpec(spec, rawSamples.length, sr, this.profile, this.calFloor);
+        const isRisingPluck =
+          this.prevRms > 0 &&
+          (spec.bandRms >= this.prevRms * 1.28 ||
+            (this.minRmsSincePeak > 0 && spec.bandRms >= this.minRmsSincePeak * 1.55));
+        const isStrongPluck =
+          this.prevRms > 0 &&
+          (spec.bandRms >= this.prevRms * 1.45 ||
+            (this.minRmsSincePeak > 0 && spec.bandRms >= this.minRmsSincePeak * 1.8));
+        const hadSilenceGap = this.silenceStreak >= 3;
+
+        if (isRisingPluck || this.lockedFreq === null || hadSilenceGap) {
+          this.freshPluckFrames = 16;
+          this.minRmsSincePeak = spec.bandRms;
+          if (isRisingPluck) this.tailRejectStreak = 0;
+        } else {
+          this.freshPluckFrames = Math.max(0, this.freshPluckFrames - 1);
+          this.minRmsSincePeak = this.minRmsSincePeak > 0 ? Math.min(this.minRmsSincePeak, spec.bandRms) : spec.bandRms;
+        }
+        this.prevRms = spec.bandRms;
+
+        const res = detectMPMFromSpec(spec, rawSamples.length, sr, this.profile, this.calFloor, focusTargetHz);
         if (!res) {
           const rr = spec.bandRms < this.noiseFloorRms ? 0.15 : 0.04;
           this.noiseFloorRms = Math.max(this.profile.minBandRms, this.noiseFloorRms * (1 - rr) + spec.bandRms * rr);
-          this.pendingFreq = null; this.pendingStreak = 0; this.missStreak++;
-          if (this.missStreak > 8) { this.lockedFreq = null; this.medHistory = []; this.euro.reset(); }
+          this.pendingFreq = null; this.pendingStreak = 0; this.silenceStreak++;
+          if (this.silenceStreak > 8) { this.lockedFreq = null; this.tailRejectStreak = 0; this.medHistory = []; this.euro.reset(); }
           return { frequency: null, clarity: 0, rms: spec.bandRms, noiseFloorRms: this.noiseFloorRms };
         }
 
-        const isNearLocked = this.lockedFreq !== null && Math.abs(1200 * Math.log2(res.frequency / this.lockedFreq)) <= 90;
+        this.silenceStreak = 0;
+
+        const centsJump = this.lockedFreq !== null ? 1200 * Math.log2(res.frequency / this.lockedFreq) : 0;
+        const isNearLocked = this.lockedFreq !== null && Math.abs(centsJump) <= 90;
         if (isNearLocked) {
-          this.missStreak = 0; this.pendingFreq = null; this.pendingStreak = 0;
+          this.tailRejectStreak = 0; this.pendingFreq = null; this.pendingStreak = 0;
           const smoothed = this.pushSmooth(res.frequency, dt);
           this.lockedFreq = smoothed;
           return { frequency: smoothed, clarity: res.clarity, rms: spec.bandRms, noiseFloorRms: this.noiseFloorRms };
+        }
+
+        if (this.lockedFreq !== null) {
+          const isOctaveJump = Math.abs(Math.abs(centsJump) - 1200) < 85;
+          const blockOctave = isOctaveJump && !isStrongPluck && !hadSilenceGap;
+          const blockDecayJump = this.freshPluckFrames === 0;
+          if (blockOctave || blockDecayJump) {
+            this.pendingFreq = null; this.pendingStreak = 0; this.tailRejectStreak++;
+            if (this.tailRejectStreak > 3) {
+              return { frequency: null, clarity: 0, rms: spec.bandRms, noiseFloorRms: this.noiseFloorRms };
+            }
+            return { frequency: this.lockedFreq, clarity: res.clarity, rms: spec.bandRms, noiseFloorRms: this.noiseFloorRms };
+          }
         }
 
         if (this.pendingFreq !== null && Math.abs(1200 * Math.log2(res.frequency / this.pendingFreq)) <= 50) {
@@ -1020,10 +1072,16 @@
           this.pendingStreak = 1;
         }
 
-        if (this.pendingStreak >= this.profile.confirmFrames) {
+        const requiredFrames =
+          this.lockedFreq !== null && Math.abs(Math.abs(centsJump) - 1200) < 85
+            ? this.profile.confirmFrames + 1
+            : this.profile.confirmFrames;
+
+        if (this.pendingStreak >= requiredFrames) {
           const snapped = this.snapSmooth(this.pendingFreq);
           this.lockedFreq = snapped;
-          this.pendingFreq = null; this.pendingStreak = 0; this.missStreak = 0;
+          this.pendingFreq = null; this.pendingStreak = 0; this.tailRejectStreak = 0;
+          this.minRmsSincePeak = spec.bandRms;
           return { frequency: snapped, clarity: res.clarity, rms: spec.bandRms, noiseFloorRms: this.noiseFloorRms };
         }
 
@@ -1044,6 +1102,8 @@
         inTuneSinceMs: null,
         switchCandidateString: null,
         switchCandidateSinceMs: null,
+        lastGoodCents: 0,
+        lastGoodFrequency: null,
       };
     }
 
@@ -1056,6 +1116,8 @@
         inTuneSinceMs: null,
         switchCandidateString: null,
         switchCandidateSinceMs: null,
+        lastGoodCents: 0,
+        lastGoodFrequency: null,
       };
     }
 
@@ -1088,10 +1150,19 @@
 
       if (freq === null) {
         return {
-          state: { ...prev, isLockedInTune: false, inTuneSinceMs: null, switchCandidateString: null, switchCandidateSinceMs: null },
+          state: {
+            ...prev,
+            isLockedInTune: false,
+            inTuneSinceMs: null,
+            switchCandidateString: null,
+            switchCandidateSinceMs: null,
+            lastGoodCents: 0,
+            lastGoodFrequency: null,
+          },
           activeString: currentString,
           target: currentTarget,
           cents: 0,
+          displayFrequency: null,
           hasLivePitch: false,
           changedUi: false,
         };
@@ -1113,20 +1184,24 @@
                   inTuneSinceMs: Math.abs(newCents) <= 3 ? nowMs : null,
                   switchCandidateString: null,
                   switchCandidateSinceMs: null,
+                  lastGoodCents: newCents,
+                  lastGoodFrequency: freq,
                 },
                 activeString: other,
                 target: newTarget,
                 cents: newCents,
+                displayFrequency: freq,
                 hasLivePitch: true,
                 changedUi: true,
               };
             }
             return {
-              state: { ...prev, inTuneSinceMs: null, isLockedInTune: false },
+              state: { ...prev, inTuneSinceMs: null },
               activeString: currentString,
               target: currentTarget,
-              cents: centsBetween(freq, currentTarget),
-              hasLivePitch: true,
+              cents: prev.lastGoodCents,
+              displayFrequency: prev.lastGoodFrequency,
+              hasLivePitch: prev.lastGoodFrequency !== null,
               changedUi: false,
             };
           }
@@ -1134,14 +1209,14 @@
             state: {
               ...prev,
               inTuneSinceMs: null,
-              isLockedInTune: false,
               switchCandidateString: other.stringNumber,
               switchCandidateSinceMs: nowMs,
             },
             activeString: currentString,
             target: currentTarget,
-            cents: centsBetween(freq, currentTarget),
-            hasLivePitch: true,
+            cents: prev.lastGoodCents,
+            displayFrequency: prev.lastGoodFrequency,
+            hasLivePitch: prev.lastGoodFrequency !== null,
             changedUi: false,
           };
         }
@@ -1182,10 +1257,13 @@
           inTuneSinceMs,
           switchCandidateString: null,
           switchCandidateSinceMs: null,
+          lastGoodCents: cents,
+          lastGoodFrequency: freq,
         },
         activeString: currentString,
         target: currentTarget,
         cents,
+        displayFrequency: freq,
         hasLivePitch: true,
         changedUi,
       };
@@ -1520,7 +1598,17 @@
             const dt = lastAnalysisAt > 0 ? (now - lastAnalysisAt) / 1000 : 1 / 30;
             lastAnalysisAt = now;
             analyser.getFloatTimeDomainData(buf);
-            const frame = tracker.process(buf, ctx.sampleRate, dt);
+
+            let focusTargetHz = null;
+            if (isGuidedActive() && !guidedState.readyToAdvance) {
+              const cur = currentTuning.strings.find((s) => s.stringNumber === guidedState.currentStringNumber) || currentTuning.strings[0];
+              if (cur) focusTargetHz = midiToFreq(cur.midi);
+            } else if (!isGuidedActive() && freeLockedStringNum !== null && !currentTuning.isChromatic) {
+              const locked = currentTuning.strings.find((s) => s.stringNumber === freeLockedStringNum);
+              if (locked) focusTargetHz = midiToFreq(locked.midi);
+            }
+
+            const frame = tracker.process(buf, ctx.sampleRate, dt, focusTargetHz);
             updateMeter(frame.rms, frame.noiseFloorRms, frame.clarity);
 
             if (isGuidedActive()) {
@@ -1533,10 +1621,13 @@
                   note: out.activeString.label,
                   octave: out.activeString.octave,
                   cents: out.cents,
-                  freq: frame.frequency,
+                  freq: out.displayFrequency,
                   target: out.target,
                   isLockedInTune: guidedState.isLockedInTune,
                   readyToAdvance: guidedState.readyToAdvance,
+                  idlePrompt: !out.hasLivePitch && guidedState.readyToAdvance
+                    ? `STRING ${out.activeString.stringNumber} TUNED ✓ • PLAY NEXT`
+                    : undefined,
                 });
                 if (out.changedUi) renderStrings();
               } else if (now - lastValidAt > 650) {

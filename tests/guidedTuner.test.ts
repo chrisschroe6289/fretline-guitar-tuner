@@ -120,3 +120,30 @@ test('Works on tight-interval tunings like DADGAD (G3 to A3 = 200 cents apart)',
   assert.equal(out.justSwitchedString, true);
   assert.equal(out.activeString.stringNumber, 2);
 });
+
+test('Holds needle & frequency steady during 260ms switch confirmation window (#3) instead of slamming to -1592¢', () => {
+  let state = createInitialGuidedState(standardStrings);
+  state = selectGuidedStringManually(state, 3); // G3 (196.0 Hz)
+  const g3Hz = midiToFrequency(standardStrings[3].midi, 440);
+  const g3SlightlyFlat = g3Hz * Math.pow(2, -1 / 1200); // -1¢ (in tune)
+
+  // Hold G3 green for 500ms -> readyToAdvance = true
+  state = stepGuidedTuner(state, g3SlightlyFlat, 0, standardStrings, 440).state;
+  const locked = stepGuidedTuner(state, g3SlightlyFlat, GUIDED_GREEN_HOLD_MS, standardStrings, 440);
+  state = locked.state;
+  assert.equal(state.readyToAdvance, true);
+  assert.ok(Math.abs(locked.cents - -1) < 0.2);
+
+  // Brief stray 78.2 Hz (close to E6 = 82.4 Hz) arrives for 150ms (< 260ms confirmation)
+  const blip1 = stepGuidedTuner(state, 78.2, 600, standardStrings, 440);
+  state = blip1.state;
+  const blip2 = stepGuidedTuner(state, 78.2, 750, standardStrings, 440);
+  state = blip2.state;
+
+  // Must stay on G3 AND hold steady at -1¢ / ~195.9 Hz (NEVER slam to -1592¢!)
+  assert.equal(blip1.activeString.stringNumber, 3);
+  assert.equal(blip2.activeString.stringNumber, 3);
+  assert.ok(Math.abs(blip1.cents - -1) < 0.5, `Expected needle held at -1¢, got ${blip1.cents.toFixed(1)}¢`);
+  assert.ok(Math.abs(blip2.cents - -1) < 0.5, `Expected needle held at -1¢, got ${blip2.cents.toFixed(1)}¢`);
+  assert.ok(blip2.displayFrequency !== null && Math.abs(blip2.displayFrequency - g3SlightlyFlat) < 0.2);
+});

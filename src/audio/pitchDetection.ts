@@ -73,6 +73,8 @@ export interface PitchDetectionOptions {
   minTonality?: number;
   /** Optional calibrated ambient power spectrum (length = fftSize/2 + 1). */
   calibratedPowerFloor?: Float32Array;
+  /** Optional target fundamental Hz to focus MPM lag search within ±4.5 semitones (blocks sympathetic rumble & 2nd-harmonic dives). */
+  focusTargetHz?: number | null;
 }
 
 export interface PitchResult {
@@ -388,6 +390,7 @@ function detectFromPowerSpectrum(
     minClarity = 0.64,
     minTonality = 0.28,
     calibratedPowerFloor,
+    focusTargetHz = null,
   } = options;
 
   if (spec.bandRms < minBandRms) {
@@ -461,28 +464,43 @@ function detectFromPowerSpectrum(
     return null;
   }
 
-  const minTau = Math.max(2, Math.floor(sampleRate / maxFrequency));
-  const maxTau = Math.min(Math.floor(n * 0.55), Math.ceil(sampleRate / minFrequency));
-  if (maxTau <= minTau + 2) {
+  const fullMinTau = Math.max(2, Math.floor(sampleRate / maxFrequency));
+  const fullMaxTau = Math.min(Math.floor(n * 0.55), Math.ceil(sampleRate / minFrequency));
+  if (fullMaxTau <= fullMinTau + 2) {
+    return null;
+  }
+
+  // Optional Guided target-band focus (±4.5 semitones around target string).
+  // Keeps full 64–1300 Hz spectrum for correlation while blocking sympathetic rumble & 2nd-harmonic dives.
+  const hasFocus = focusTargetHz !== null && focusTargetHz > 0;
+  const effectiveMinFreq = hasFocus
+    ? Math.max(minFrequency, focusTargetHz * Math.pow(2, -4.5 / 12))
+    : minFrequency;
+  const effectiveMaxFreq = hasFocus
+    ? Math.min(maxFrequency, focusTargetHz * Math.pow(2, 4.5 / 12))
+    : maxFrequency;
+  const focusMinTau = Math.max(fullMinTau, Math.floor(sampleRate / effectiveMaxFreq));
+  const focusMaxTau = Math.min(fullMaxTau, Math.ceil(sampleRate / effectiveMinFreq));
+  if (focusMaxTau <= focusMinTau + 2) {
     return null;
   }
 
   // Exact unbiased normalized autocorrelation using cached Hann window autocorrelation.
   const { autoNorm } = getHannData(n);
-  const nsdf = new Float32Array(maxTau + 2);
-  for (let tau = 0; tau <= maxTau + 1; tau++) {
+  const nsdf = new Float32Array(fullMaxTau + 2);
+  for (let tau = 0; tau <= fullMaxTau + 1; tau++) {
     nsdf[tau] = re[tau] / (r0 * autoNorm[tau]);
   }
 
   // MPM Key-Maximum picking:
   // 1. Move past the initial zero-lag positive lobe until nsdf drops <= 0.
   let startTau = 1;
-  while (startTau < maxTau && nsdf[startTau] > 0) {
+  while (startTau < fullMaxTau && nsdf[startTau] > 0) {
     startTau++;
   }
-  startTau = Math.max(startTau, minTau);
+  startTau = Math.max(startTau, fullMinTau);
 
-  // 2. Collect the maximum of every positive lobe inside [startTau, maxTau].
+  // 2. Collect the maximum of every positive lobe inside [startTau, fullMaxTau].
   interface KeyMax {
     tau: number;
     val: number;
@@ -492,7 +510,7 @@ function detectFromPowerSpectrum(
   let lobeBestTau = -1;
   let lobeBestVal = -Infinity;
 
-  for (let tau = startTau; tau <= maxTau; tau++) {
+  for (let tau = startTau; tau <= fullMaxTau; tau++) {
     const v = nsdf[tau];
     if (v > 0) {
       if (!inPositive) {
@@ -504,7 +522,7 @@ function detectFromPowerSpectrum(
         lobeBestTau = tau;
       }
     } else if (inPositive) {
-      if (lobeBestTau >= minTau) {
+      if (lobeBestTau >= fullMinTau) {
         keyMaxima.push({ tau: lobeBestTau, val: lobeBestVal });
       }
       inPositive = false;
@@ -512,7 +530,7 @@ function detectFromPowerSpectrum(
       lobeBestVal = -Infinity;
     }
   }
-  if (inPositive && lobeBestTau >= minTau) {
+  if (inPositive && lobeBestTau >= fullMinTau) {
     keyMaxima.push({ tau: lobeBestTau, val: lobeBestVal });
   }
 
@@ -531,20 +549,28 @@ function detectFromPowerSpectrum(
     return null;
   }
 
-  // 3. MPM rule: pick the FIRST key maximum >= 0.80 * globalMax.
-  // Tightens low-string (Eb2/D2) fundamental lock while still staying far above T/2 (~0.25-0.45).
-  const pickThreshold = globalMax * 0.80;
-  let chosen: KeyMax = keyMaxima[0];
+  // 3. MPM rule: pick the FIRST key maximum inside the active focus band >= 0.80 * globalMax.
+  // Checking against full-range globalMax rejects T/2 sub-lobes of out-of-band low strings,
+  // while a decaying 2nd harmonic (2*T inside focus band) still matches globalMax and stays locked on f0.
+  const pickThreshold = Math.max(minClarity, globalMax * 0.80);
+  let chosen: KeyMax | null = null;
   for (const km of keyMaxima) {
+    if (km.tau < focusMinTau || km.tau > focusMaxTau) {
+      continue;
+    }
     if (km.val >= pickThreshold) {
       chosen = km;
       break;
     }
   }
 
+  if (!chosen) {
+    return null;
+  }
+
   // 4. Parabolic sub-sample interpolation around chosen.tau for < 0.3 cent accuracy.
   let refinedTau = chosen.tau;
-  if (chosen.tau > 1 && chosen.tau <= maxTau) {
+  if (chosen.tau > 1 && chosen.tau <= fullMaxTau) {
     const y0 = nsdf[chosen.tau - 1];
     const y1 = nsdf[chosen.tau];
     const y2 = nsdf[chosen.tau + 1];
@@ -558,7 +584,7 @@ function detectFromPowerSpectrum(
   }
 
   const frequency = sampleRate / refinedTau;
-  if (!Number.isFinite(frequency) || frequency < minFrequency || frequency > maxFrequency) {
+  if (!Number.isFinite(frequency) || frequency < effectiveMinFreq || frequency > effectiveMaxFreq) {
     return null;
   }
 
@@ -712,7 +738,11 @@ export class AdaptivePitchTracker {
   private lockedFreq: number | null = null;
   private pendingFreq: number | null = null;
   private pendingStreak = 0;
-  private missStreak = 0;
+  private silenceStreak = 0;
+  private tailRejectStreak = 0;
+  private prevRms = 0;
+  private minRmsSincePeak = 0;
+  private freshPluckFrames = 0;
 
   constructor(mode: SensitivityMode = 'balanced') {
     this.profile = SENSITIVITY_PROFILES[mode];
@@ -752,13 +782,18 @@ export class AdaptivePitchTracker {
     this.lockedFreq = null;
     this.pendingFreq = null;
     this.pendingStreak = 0;
-    this.missStreak = 0;
+    this.silenceStreak = 0;
+    this.tailRejectStreak = 0;
+    this.prevRms = 0;
+    this.minRmsSincePeak = 0;
+    this.freshPluckFrames = 0;
   }
 
   process(
     rawSamples: Float32Array,
     sampleRate: number,
-    dtSeconds: number = 1 / 30
+    dtSeconds: number = 1 / 30,
+    focusTargetHz: number | null = null
   ): AdaptiveTrackFrame {
     const spec = computeGuitarBandPowerSpectrum(rawSamples, sampleRate);
 
@@ -788,6 +823,31 @@ export class AdaptivePitchTracker {
       };
     }
 
+    // Track pluck onset vs. decaying tail so tail-end sympathetic resonances or
+    // 2nd-harmonic overtones can never snap the tuner away from a sustaining note.
+    const isRisingPluck =
+      this.prevRms > 0 &&
+      (spec.bandRms >= this.prevRms * 1.28 ||
+        (this.minRmsSincePeak > 0 && spec.bandRms >= this.minRmsSincePeak * 1.55));
+    const isStrongPluck =
+      this.prevRms > 0 &&
+      (spec.bandRms >= this.prevRms * 1.45 ||
+        (this.minRmsSincePeak > 0 && spec.bandRms >= this.minRmsSincePeak * 1.8));
+    const hadSilenceGap = this.silenceStreak >= 3;
+
+    if (isRisingPluck || this.lockedFreq === null || hadSilenceGap) {
+      this.freshPluckFrames = 16;
+      this.minRmsSincePeak = spec.bandRms;
+      if (isRisingPluck) {
+        this.tailRejectStreak = 0;
+      }
+    } else {
+      this.freshPluckFrames = Math.max(0, this.freshPluckFrames - 1);
+      this.minRmsSincePeak =
+        this.minRmsSincePeak > 0 ? Math.min(this.minRmsSincePeak, spec.bandRms) : spec.bandRms;
+    }
+    this.prevRms = spec.bandRms;
+
     const result = detectFromPowerSpectrum(spec, rawSamples.length, {
       sampleRate,
       minBandRms: this.profile.minBandRms,
@@ -796,6 +856,7 @@ export class AdaptivePitchTracker {
       minClarity: this.profile.minClarity,
       minTonality: this.profile.minTonality,
       calibratedPowerFloor: this.calibratedPowerFloor ?? undefined,
+      focusTargetHz,
     });
 
     if (!result) {
@@ -806,9 +867,10 @@ export class AdaptivePitchTracker {
       );
       this.pendingFreq = null;
       this.pendingStreak = 0;
-      this.missStreak++;
-      if (this.missStreak > 8) {
+      this.silenceStreak++;
+      if (this.silenceStreak > 8) {
         this.lockedFreq = null;
+        this.tailRejectStreak = 0;
         this.smoother.reset();
       }
       return {
@@ -820,13 +882,15 @@ export class AdaptivePitchTracker {
       };
     }
 
+    this.silenceStreak = 0;
+
     // Continuing on the locked string (tuning peg turn / vibrato within ±90 cents)
-    const isNearLocked =
-      this.lockedFreq !== null &&
-      Math.abs(1200 * Math.log2(result.frequency / this.lockedFreq)) <= 90;
+    const centsJump =
+      this.lockedFreq !== null ? 1200 * Math.log2(result.frequency / this.lockedFreq) : 0;
+    const isNearLocked = this.lockedFreq !== null && Math.abs(centsJump) <= 90;
 
     if (isNearLocked) {
-      this.missStreak = 0;
+      this.tailRejectStreak = 0;
       this.pendingFreq = null;
       this.pendingStreak = 0;
       const smoothFreq = this.smoother.push(result.frequency, dtSeconds);
@@ -838,6 +902,41 @@ export class AdaptivePitchTracker {
         noiseFloorRms: this.noiseFloorRms,
         snrDb: result.snrDb,
       };
+    }
+
+    // Decay-Safe Jump & Octave Guard (#2):
+    // While locked onto a sustaining note, reject sudden large pitch jumps during the
+    // decaying tail (e.g. sympathetic body resonance at 78 Hz or 2nd harmonic at +1200¢)
+    // unless a fresh pluck onset or silence gap occurred.
+    if (this.lockedFreq !== null) {
+      const isOctaveJump = Math.abs(Math.abs(centsJump) - 1200) < 85;
+      const blockOctave = isOctaveJump && !isStrongPluck && !hadSilenceGap;
+      const blockDecayJump = this.freshPluckFrames === 0;
+
+      if (blockOctave || blockDecayJump) {
+        this.pendingFreq = null;
+        this.pendingStreak = 0;
+        this.tailRejectStreak++;
+        // Hold lockedFreq for up to 3 glitch frames; if the dying tail persists,
+        // return null (so UI gently fades to idle) while keeping lockedFreq armed
+        // against the decaying artifact until true silence or a fresh pluck arrives.
+        if (this.tailRejectStreak > 3) {
+          return {
+            frequency: null,
+            clarity: 0,
+            rms: spec.bandRms,
+            noiseFloorRms: this.noiseFloorRms,
+            snrDb: 0,
+          };
+        }
+        return {
+          frequency: this.lockedFreq,
+          clarity: result.clarity,
+          rms: spec.bandRms,
+          noiseFloorRms: this.noiseFloorRms,
+          snrDb: result.snrDb,
+        };
+      }
     }
 
     // Switching to a new note/string: require consecutive consistent frames so
@@ -853,12 +952,18 @@ export class AdaptivePitchTracker {
       this.pendingStreak = 1;
     }
 
-    if (this.pendingStreak >= this.profile.confirmFrames) {
+    const requiredFrames =
+      this.lockedFreq !== null && Math.abs(Math.abs(centsJump) - 1200) < 85
+        ? this.profile.confirmFrames + 1
+        : this.profile.confirmFrames;
+
+    if (this.pendingStreak >= requiredFrames) {
       const snapped = this.smoother.snap(this.pendingFreq);
       this.lockedFreq = snapped;
       this.pendingFreq = null;
       this.pendingStreak = 0;
-      this.missStreak = 0;
+      this.tailRejectStreak = 0;
+      this.minRmsSincePeak = spec.bandRms;
       return {
         frequency: snapped,
         clarity: result.clarity,
