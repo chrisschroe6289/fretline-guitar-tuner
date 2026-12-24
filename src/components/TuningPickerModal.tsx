@@ -30,7 +30,6 @@ interface TuningPickerModalProps {
   onSelectTuning: (preset: TuningPreset) => void;
   onChangeA4: (nextHz: number) => void;
   onChangeSensitivity: (mode: SensitivityMode) => void;
-  onCalibrateNoise: () => void;
   onClose: () => void;
 }
 
@@ -45,7 +44,6 @@ export const TuningPickerModal: React.FC<TuningPickerModalProps> = ({
   onSelectTuning,
   onChangeA4,
   onChangeSensitivity,
-  onCalibrateNoise,
   onClose,
 }) => {
   return (
@@ -73,13 +71,20 @@ export const TuningPickerModal: React.FC<TuningPickerModalProps> = ({
             contentContainerStyle={styles.listContent}
             showsVerticalScrollIndicator={false}
           >
-            {/* Mic Sensitivity & Background Noise Filter */}
+            {/* Mic Sensitivity & Background Noise Filter (auto-calibrates 1s on selection) */}
             <View style={styles.sectionBox}>
               <View style={styles.sectionTopRow}>
                 <View style={styles.sectionHeaderLeft}>
                   <Text style={styles.calLabel}>MIC SENSITIVITY & NOISE FILTER</Text>
-                  <Text style={styles.calSub}>
-                    {SENSITIVITY_PROFILES[sensitivity].description}
+                  <Text
+                    style={[
+                      styles.calSub,
+                      isCalibratingNoise && styles.calSubActive,
+                    ]}
+                  >
+                    {isCalibratingNoise
+                      ? 'Calibrating room noise (stay quiet 1s)...'
+                      : SENSITIVITY_PROFILES[sensitivity].description}
                   </Text>
                 </View>
               </View>
@@ -94,35 +99,24 @@ export const TuningPickerModal: React.FC<TuningPickerModalProps> = ({
                       style={[
                         styles.segmentButton,
                         active && styles.segmentButtonActive,
+                        active && isCalibratingNoise && styles.segmentButtonCalibrating,
                       ]}
                     >
                       <Text
                         style={[
                           styles.segmentText,
                           active && styles.segmentTextActive,
+                          active && isCalibratingNoise && styles.segmentTextCalibrating,
                         ]}
                       >
-                        {SENSITIVITY_PROFILES[mode].label}
+                        {active && isCalibratingNoise
+                          ? 'Calibrating...'
+                          : SENSITIVITY_PROFILES[mode].label}
                       </Text>
                     </Pressable>
                   );
                 })}
               </View>
-
-              <Pressable
-                onPress={onCalibrateNoise}
-                disabled={isCalibratingNoise}
-                style={[
-                  styles.calibrateButton,
-                  isCalibratingNoise && styles.calibrateButtonActive,
-                ]}
-              >
-                <Text style={styles.calibrateText}>
-                  {isCalibratingNoise
-                    ? 'Listening to room noise (stay quiet 1s)...'
-                    : 'Calibrate Room Noise Floor (1s)'}
-                </Text>
-              </Pressable>
             </View>
 
             {/* A4 Reference Pitch Calibration */}
@@ -290,6 +284,10 @@ const styles = StyleSheet.create({
     borderColor: COLORS.accent,
     backgroundColor: 'rgba(56, 189, 248, 0.14)',
   },
+  segmentButtonCalibrating: {
+    borderColor: COLORS.close,
+    backgroundColor: COLORS.closeGlow,
+  },
   segmentText: {
     fontSize: 11,
     fontWeight: '700',
@@ -298,23 +296,12 @@ const styles = StyleSheet.create({
   segmentTextActive: {
     color: COLORS.accent,
   },
-  calibrateButton: {
-    paddingVertical: 9,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-    backgroundColor: COLORS.surfaceElevated,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    alignItems: 'center',
+  segmentTextCalibrating: {
+    color: COLORS.close,
   },
-  calibrateButtonActive: {
-    borderColor: COLORS.close,
-    backgroundColor: COLORS.closeGlow,
-  },
-  calibrateText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: COLORS.textPrimary,
+  calSubActive: {
+    color: COLORS.close,
+    fontWeight: '600',
   },
   calibrationBox: {
     flexDirection: 'row',

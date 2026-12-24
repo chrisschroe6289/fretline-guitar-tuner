@@ -296,19 +296,6 @@
       color: var(--text-2);
     }
 
-    .small-btn {
-      padding: 6px 10px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--text);
-      font-size: 11px;
-      font-weight: 700;
-      cursor: pointer;
-    }
-
-    .small-btn:disabled { opacity: 0.6; }
-
     .segments {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -330,6 +317,12 @@
       border-color: var(--blue);
       background: var(--blue-glow);
       color: var(--blue);
+    }
+
+    .seg-btn.calibrating {
+      border-color: var(--amber);
+      background: var(--amber-glow);
+      color: var(--amber);
     }
 
     .desc-text {
@@ -505,7 +498,7 @@
     <header class="topbar">
       <div>
         <div class="brand">FRETLINE</div>
-        <div class="subtitle">MPM DENOISED TUNER v3.1</div>
+        <div class="subtitle">MPM DENOISED TUNER v3.2</div>
       </div>
       <button id="micBtn" class="mic-btn" type="button">
         <span class="mic-dot"></span>
@@ -583,7 +576,6 @@
     <section class="card">
       <div class="section-head">
         <span class="section-title">SENSITIVITY &amp; NOISE FILTER</span>
-        <button id="calibrateBtn" class="small-btn" type="button">Calibrate Room (1s)</button>
       </div>
       <div id="sensitivityRow" class="segments"></div>
       <div id="sensitivityDesc" class="desc-text"></div>
@@ -1176,6 +1168,15 @@
     async function stopMic() {
       isListening = false;
       cancelAnimationFrame(rafId);
+      if (calTimerId) {
+        clearTimeout(calTimerId);
+        calTimerId = null;
+      }
+      if (isCalibratingRoom) {
+        isCalibratingRoom = false;
+        tracker.finishCalibration();
+        renderSensitivity();
+      }
       if (micStream) {
         micStream.getTracks().forEach((t) => t.stop());
         micStream = null;
@@ -1273,41 +1274,74 @@
       else startMic();
     });
 
-    document.getElementById('calibrateBtn').addEventListener('click', async () => {
+    let isCalibratingRoom = false;
+    let calTimerId = null;
+    let bannerTimerId = null;
+
+    async function selectSensitivityAndCalibrate(mode) {
+      sensitivity = mode;
+      tracker.setMode(mode);
+
+      if (calTimerId) {
+        clearTimeout(calTimerId);
+        calTimerId = null;
+      }
+      if (bannerTimerId) {
+        clearTimeout(bannerTimerId);
+        bannerTimerId = null;
+      }
+
       if (!isListening) {
+        renderSensitivity();
         await startMic();
         if (!isListening) return;
       }
-      const btn = document.getElementById('calibrateBtn');
-      btn.disabled = true;
-      btn.textContent = 'Sampling (1s)...';
-      showBanner('Calibrating room noise...', 'Stay quiet for 1 second so Fretline learns your room noise profile.', '#F59E0B');
+
+      isCalibratingRoom = true;
+      renderSensitivity();
+      showBanner(
+        `Calibrating ${PROFILES[mode].label}...`,
+        'Stay quiet for 1 second so Fretline learns your room noise profile.',
+        '#F59E0B'
+      );
       tracker.startCalibration();
-      setTimeout(() => {
+
+      calTimerId = setTimeout(() => {
         const floor = tracker.finishCalibration();
-        btn.disabled = false;
-        btn.textContent = 'Calibrate Room (1s)';
-        showBanner('Room noise profile learned', `Background floor mapped (${rmsToDb(floor).toFixed(0)} dBFS). Pluck a string!`, '#10B981');
-        setTimeout(() => hideBanner(), 2600);
+        isCalibratingRoom = false;
+        calTimerId = null;
+        renderSensitivity();
+        showBanner(
+          `${PROFILES[mode].label} ready`,
+          `Room noise profile mapped (${rmsToDb(floor).toFixed(0)} dBFS). Pluck a string!`,
+          '#10B981'
+        );
+        bannerTimerId = setTimeout(() => {
+          hideBanner();
+          bannerTimerId = null;
+        }, 2400);
       }, 1000);
-    });
+    }
 
     function renderSensitivity() {
       const row = document.getElementById('sensitivityRow');
       row.innerHTML = '';
       ['studio', 'balanced', 'stage'].forEach((mode) => {
+        const isActive = sensitivity === mode;
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = `seg-btn${sensitivity === mode ? ' active' : ''}`;
-        btn.textContent = PROFILES[mode].label;
+        btn.className = `seg-btn${isActive ? (isCalibratingRoom ? ' calibrating' : ' active') : ''}`;
+        btn.textContent = isActive && isCalibratingRoom ? 'Calibrating...' : PROFILES[mode].label;
         btn.addEventListener('click', () => {
-          sensitivity = mode;
-          tracker.setMode(mode);
-          renderSensitivity();
+          void selectSensitivityAndCalibrate(mode);
         });
         row.appendChild(btn);
       });
-      document.getElementById('sensitivityDesc').textContent = PROFILES[sensitivity].description;
+      const desc = document.getElementById('sensitivityDesc');
+      desc.textContent = isCalibratingRoom
+        ? 'Sampling room noise floor (stay quiet 1s)...'
+        : PROFILES[sensitivity].description;
+      desc.style.color = isCalibratingRoom ? 'var(--amber)' : 'var(--muted)';
     }
 
     function renderStrings() {

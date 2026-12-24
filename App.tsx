@@ -217,6 +217,20 @@ function TunerScreen() {
     }
   }, [isListening, start, stop]);
 
+  const handleSelectSensitivity = useCallback(
+    async (mode: SensitivityMode) => {
+      setSensitivity(mode);
+      if (Platform.OS !== 'web') {
+        void Haptics.selectionAsync();
+      }
+      if (!isListening) {
+        await start();
+      }
+      calibrateRoomNoise();
+    },
+    [calibrateRoomNoise, isListening, start]
+  );
+
   const tunedCount = Object.values(tunedStrings).filter(Boolean).length;
 
   return (
@@ -344,8 +358,9 @@ function TunerScreen() {
         isCalibratingNoise={isCalibratingNoise}
         onSelectTuning={handleSelectTuning}
         onChangeA4={setA4Hz}
-        onChangeSensitivity={setSensitivity}
-        onCalibrateNoise={calibrateRoomNoise}
+        onChangeSensitivity={(mode) => {
+          void handleSelectSensitivity(mode);
+        }}
         onClose={() => setPickerOpen(false)}
       />
     </SafeAreaView>
