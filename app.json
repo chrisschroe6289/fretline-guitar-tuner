@@ -1,17 +1,24 @@
 {
   "expo": {
-    "name": "guitar-tuner",
-    "slug": "guitar-tuner",
+    "name": "Fretline Tuner",
+    "slug": "fretline-tuner",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#0B0D11",
     "ios": {
-      "supportsTablet": true
+      "bundleIdentifier": "com.chrisschroe6289.fretlinetuner",
+      "supportsTablet": false,
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSMicrophoneUsageDescription": "Fretline Tuner listens to your guitar through the microphone to detect string pitch in real time. Audio is processed entirely on-device and is never recorded or uploaded."
+      }
     },
     "android": {
+      "package": "com.chrisschroe6289.fretlinetuner",
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#0B0D11",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
@@ -20,6 +27,19 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "plugins": [
+      [
+        "react-native-audio-api",
+        {
+          "iosBackgroundMode": false,
+          "iosMicrophonePermission": "Fretline Tuner listens to your guitar through the microphone to detect string pitch in real time. Audio is processed entirely on-device and is never recorded or uploaded.",
+          "androidPermissions": [
+            "android.permission.RECORD_AUDIO"
+          ],
+          "androidForegroundService": false
+        }
+      ]
+    ]
   }
 }
