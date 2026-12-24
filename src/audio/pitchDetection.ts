@@ -254,12 +254,16 @@ interface PowerSpectrumResult {
   highMedianPower: number;
 }
 
-function medianOf(arr: number[]): number {
+function noiseFloorQuantile(arr: number[]): number {
   if (arr.length === 0) {
     return 0;
   }
   arr.sort((a, b) => a - b);
-  return arr[Math.floor(arr.length * 0.5)];
+  // 30th percentile stays in the quiet spectral valleys between low-string harmonics
+  // instead of getting inflated by Eb2/D2/E2 mainlobes. Dividing by 0.515 (ln(1/0.7)/ln(2))
+  // normalizes it to the exact equivalent median for exponential/broadband room noise.
+  const q30 = arr[Math.floor(arr.length * 0.30)];
+  return q30 / 0.515;
 }
 
 function computeGuitarBandPowerSpectrum(
@@ -293,20 +297,20 @@ function computeGuitarBandPowerSpectrum(
   const binHz = sampleRate / fftSize;
   const power = new Float32Array(half + 1);
 
-  // Brick-wall guitar band: 66 Hz – 1300 Hz (smooth cosine taper 63..69 Hz and 1250..1380 Hz).
-  // Eliminates 50/60 Hz mains hum, HVAC rumble, and high-frequency fan hiss
-  // while passing Drop D (73.4 Hz) and Standard Low E2 (82.4 Hz) at 100% strength.
-  const lowCutStart = 63;
-  const lowCutEnd = 69;
+  // Brick-wall guitar band: 64 Hz – 1300 Hz (smooth cosine taper 61..66 Hz and 1250..1380 Hz).
+  // Passes Drop C (65.4 Hz), Full-Step Down D2 (73.4 Hz), Half-Step Down Eb2 (77.8 Hz),
+  // and Standard E2 (82.4 Hz) cleanly while stripping 50/60 Hz hum skirt and fan hiss.
+  const lowCutStart = 61;
+  const lowCutEnd = 66;
   const highCutStart = 1250;
   const highCutEnd = 1380;
 
   const bandStartBin = Math.max(2, Math.ceil(lowCutStart / binHz));
   const bandEndBin = Math.min(half - 1, Math.ceil(highCutEnd / binHz));
 
-  // Suppress monotonic falling skirt of strong sub-65 Hz energy (50/60 Hz mains hum
-  // Hann mainlobe leaking into 68–78 Hz) without touching real guitar peaks like Drop D (73.4 Hz).
-  const skirtLimitBin = Math.min(bandEndBin, Math.ceil(84 / binHz));
+  // Suppress monotonic falling skirt of strong sub-62 Hz energy (50/60 Hz mains hum
+  // Hann mainlobe leaking upward) without touching real guitar peaks like D2 (73.4 Hz) or Eb2 (77.8 Hz).
+  const skirtLimitBin = Math.min(bandEndBin, Math.ceil(80 / binHz));
   const rawLowPow = new Float32Array(skirtLimitBin + 2);
   for (let k = Math.max(1, bandStartBin - 2); k <= skirtLimitBin + 1; k++) {
     rawLowPow[k] = re[k] * re[k] + im[k] * im[k];
@@ -344,11 +348,11 @@ function computeGuitarBandPowerSpectrum(
     power[k] = p;
     bandPowerSum += p;
 
-    if (f >= lowCutEnd && f < 220) {
+    if (f >= lowCutEnd && f < 320) {
       lowVals.push(p);
-    } else if (f >= 220 && f < 550) {
+    } else if (f >= 320 && f < 650) {
       midVals.push(p);
-    } else if (f >= 550 && f <= highCutStart) {
+    } else if (f >= 650 && f <= highCutStart) {
       highVals.push(p);
     }
   }
@@ -363,9 +367,9 @@ function computeGuitarBandPowerSpectrum(
     bandStartBin,
     bandEndBin,
     bandRms,
-    lowMedianPower: medianOf(lowVals),
-    midMedianPower: medianOf(midVals),
-    highMedianPower: medianOf(highVals),
+    lowMedianPower: noiseFloorQuantile(lowVals),
+    midMedianPower: noiseFloorQuantile(midVals),
+    highMedianPower: noiseFloorQuantile(highVals),
   };
 }
 
@@ -377,7 +381,7 @@ function detectFromPowerSpectrum(
   const {
     sampleRate,
     minBandRms = 0.00035,
-    minFrequency = 68,
+    minFrequency = 64,
     maxFrequency = 1050,
     medianSubtractFactor = 1.8,
     calSubtractFactor = 1.2,
@@ -413,7 +417,7 @@ function detectFromPowerSpectrum(
 
     const f = k * binHz;
     const subBandMedian =
-      f < 220 ? lowMedianPower : f < 550 ? midMedianPower : highMedianPower;
+      f < 320 ? lowMedianPower : f < 650 ? midMedianPower : highMedianPower;
 
     const calNoise =
       calibratedPowerFloor && k < calibratedPowerFloor.length
@@ -428,9 +432,9 @@ function detectFromPowerSpectrum(
       if (ratio > bestPeakSnrRatio) {
         bestPeakSnrRatio = ratio;
       }
-      // Gentle low-partial tilt on the already-denoised spectrum minimizes steel-string
-      // upper-partial sharpness without skewing broadband/pink noise subtraction.
-      const tiltPow = 1 / (1 + (f / 450) * (f / 450));
+      // Low-end emphasis tilt (300 Hz corner) compensates for iPhone mic roll-off below 130 Hz
+      // and minimizes upper-partial steel-string inharmonicity sharpness on Eb2/D2/E2.
+      const tiltPow = 1 / (1 + (f / 300) * (f / 300));
       const weighted = clean * tiltPow;
       re[k] = weighted;
       re[fftSize - k] = weighted;
@@ -441,8 +445,8 @@ function detectFromPowerSpectrum(
     return null;
   }
 
-  // Tonality gate: broadband room noise has low energy excess above the median power floor;
-  // guitar strings concentrate energy into sharp harmonic peaks well above the median.
+  // Tonality gate: broadband room noise has low energy excess above the spectral floor;
+  // guitar strings concentrate energy into sharp harmonic peaks well above the floor.
   const tonality = cleanBandSum / rawBandSum;
   if (tonality < minTonality) {
     return null;
@@ -527,9 +531,9 @@ function detectFromPowerSpectrum(
     return null;
   }
 
-  // 3. Classic MPM rule: pick the FIRST key maximum >= 0.84 * globalMax.
-  // Eliminates both subharmonic (2*T) and 2nd-harmonic (T/2) octave errors!
-  const pickThreshold = globalMax * 0.84;
+  // 3. MPM rule: pick the FIRST key maximum >= 0.80 * globalMax.
+  // Tightens low-string (Eb2/D2) fundamental lock while still staying far above T/2 (~0.25-0.45).
+  const pickThreshold = globalMax * 0.80;
   let chosen: KeyMax = keyMaxima[0];
   for (const km of keyMaxima) {
     if (km.val >= pickThreshold) {

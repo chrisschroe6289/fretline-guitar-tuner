@@ -505,7 +505,7 @@
     <header class="topbar">
       <div>
         <div class="brand">FRETLINE</div>
-        <div class="subtitle">MPM DENOISED TUNER v3</div>
+        <div class="subtitle">MPM DENOISED TUNER v3.1</div>
       </div>
       <button id="micBtn" class="mic-btn" type="button">
         <span class="mic-dot"></span>
@@ -726,10 +726,10 @@
       return d;
     }
 
-    function medianOf(arr) {
+    function noiseFloorQuantile(arr) {
       if (arr.length === 0) return 0;
       arr.sort((a, b) => a - b);
-      return arr[Math.floor(arr.length * 0.5)];
+      return arr[Math.floor(arr.length * 0.30)] / 0.515;
     }
 
     function computeGuitarBandPower(samples, sr) {
@@ -751,12 +751,12 @@
       const binHz = sr / fftSize;
       const power = new Float32Array(half + 1);
 
-      const lowCutStart = 63, lowCutEnd = 69, highCutStart = 1250, highCutEnd = 1380;
+      const lowCutStart = 61, lowCutEnd = 66, highCutStart = 1250, highCutEnd = 1380;
       const bandStartBin = Math.max(2, Math.ceil(lowCutStart / binHz));
       const bandEndBin = Math.min(half - 1, Math.ceil(highCutEnd / binHz));
 
-      // Strip falling Hann skirt of sub-65 Hz 50/60 Hz mains hum
-      const skirtLimit = Math.min(bandEndBin, Math.ceil(84 / binHz));
+      // Strip falling Hann skirt of sub-62 Hz 50/60 Hz mains hum without clipping D2/Eb2
+      const skirtLimit = Math.min(bandEndBin, Math.ceil(80 / binHz));
       const rawLow = new Float32Array(skirtLimit + 2);
       for (let k = Math.max(1, bandStartBin - 2); k <= skirtLimit + 1; k++) {
         rawLow[k] = re[k] * re[k] + im[k] * im[k];
@@ -778,15 +778,15 @@
         const p = (re[k] * re[k] + im[k] * im[k]) * w * w;
         power[k] = p;
         bandSum += p;
-        if (f >= lowCutEnd && f < 220) lowV.push(p);
-        else if (f >= 220 && f < 550) midV.push(p);
-        else if (f >= 550 && f <= highCutStart) highV.push(p);
+        if (f >= lowCutEnd && f < 320) lowV.push(p);
+        else if (f >= 320 && f < 650) midV.push(p);
+        else if (f >= 650 && f <= highCutStart) highV.push(p);
       }
 
       const bandRms = Math.sqrt(((2 * bandSum) / (fftSize * n)) * (8 / 3));
       return {
         power, fftSize, binHz, bandStartBin, bandEndBin, bandRms,
-        lowMed: medianOf(lowV), midMed: medianOf(midV), highMed: medianOf(highV),
+        lowMed: noiseFloorQuantile(lowV), midMed: noiseFloorQuantile(midV), highMed: noiseFloorQuantile(highV),
       };
     }
 
@@ -800,13 +800,13 @@
         const p = power[k];
         rawSum += p;
         const f = k * binHz;
-        const subMed = f < 220 ? lowMed : f < 550 ? midMed : highMed;
+        const subMed = f < 320 ? lowMed : f < 650 ? midMed : highMed;
         const calN = calFloor && k < calFloor.length ? calFloor[k] * profile.calSubtractFactor : 0;
         const floor = Math.max(subMed * profile.medianSubtractFactor, calN);
         const clean = p > floor ? p - floor : 0;
         if (clean > 0) {
           cleanSum += clean;
-          const tiltPow = 1 / (1 + (f / 450) * (f / 450));
+          const tiltPow = 1 / (1 + (f / 300) * (f / 300));
           const w = clean * tiltPow;
           re[k] = w; re[fftSize - k] = w;
         }
@@ -820,7 +820,7 @@
       if (r0 <= 0) return null;
 
       const minTau = Math.max(2, Math.floor(sr / 1050));
-      const maxTau = Math.min(Math.floor(n * 0.55), Math.ceil(sr / 68));
+      const maxTau = Math.min(Math.floor(n * 0.55), Math.ceil(sr / 64));
       if (maxTau <= minTau + 2) return null;
 
       const { autoNorm } = getHannData(n);
@@ -850,7 +850,7 @@
       for (const km of keyMaxima) if (km.val > gMax) gMax = km.val;
       if (gMax < profile.minClarity) return null;
 
-      const pickThresh = gMax * 0.84;
+      const pickThresh = gMax * 0.80;
       let chosen = keyMaxima[0];
       for (const km of keyMaxima) { if (km.val >= pickThresh) { chosen = km; break; } }
 
@@ -865,7 +865,7 @@
       }
 
       const freq = sr / refTau;
-      if (!Number.isFinite(freq) || freq < 68 || freq > 1050) return null;
+      if (!Number.isFinite(freq) || freq < 64 || freq > 1050) return null;
       return { frequency: freq, clarity: Math.min(1, chosen.val) };
     }
 

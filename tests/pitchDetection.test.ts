@@ -249,6 +249,37 @@ test('detectPitchMPM handles low Drop D (D2 = 73.42 Hz) detuned flat by 18 cents
   assert.ok(Math.abs(cents - -18) < 2.0, `Expected ~-18 cents, got ${cents.toFixed(2)}`);
 });
 
+test('Half-Step Down (Eb2, Ab2, Db3) and Full-Step Down (D2) lock tightly even with severe iPhone mic low-end rolloff', () => {
+  const sampleRate = 48000;
+  const ebTuning = TUNING_PRESETS.find((t) => t.id === 'eb-standard')!;
+  const dTuning = TUNING_PRESETS.find((t) => t.id === 'd-standard')!;
+  const lowStrings = [ebTuning.strings[0], ebTuning.strings[1], ebTuning.strings[2], dTuning.strings[0]];
+
+  for (const s of lowStrings) {
+    const targetHz = midiToFrequency(s.midi, 440);
+    const tracker = new AdaptivePitchTracker('balanced');
+    let locked: number | null = null;
+
+    for (let f = 0; f < 5; f++) {
+      // Simulate iPhone mic low-end rolloff + quiet room noise
+      const guitar = synthesizeRealGuitar(targetHz, sampleRate, 4096, 0.012, true);
+      const noise = synthesizeHeavyBackgroundNoise(sampleRate, 4096, 0.005, 900 + f);
+      const mixed = new Float32Array(4096);
+      for (let i = 0; i < 4096; i++) mixed[i] = guitar[i] + noise[i];
+
+      const res = tracker.process(mixed, sampleRate, 1 / 30);
+      if (res.frequency !== null) locked = res.frequency;
+    }
+
+    assert.ok(locked !== null, `Failed to lock onto low string ${s.label}${s.octave} (${targetHz.toFixed(1)} Hz)`);
+    const err = Math.abs(centsBetween(locked, targetHz));
+    assert.ok(
+      err < 2.5,
+      `Low string ${s.label}${s.octave} off by ${err.toFixed(2)} cents (got ${locked.toFixed(2)} Hz vs ${targetHz.toFixed(2)} Hz)`
+    );
+  }
+});
+
 test('OneEuroPitchFilter dampens micro-jitter, helpers & AudioRingBuffer work accurately', () => {
   const filter = new OneEuroPitchFilter(1.25, 0.09, 1.0);
   const outputs: number[] = [];
