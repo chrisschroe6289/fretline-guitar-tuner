@@ -16,6 +16,8 @@ interface TunerGaugeProps {
   targetFrequency: number | null;
   isListening: boolean;
   isLockedInTune: boolean;
+  readyToAdvance?: boolean;
+  idlePrompt?: string;
   signalRms: number;
   noiseFloorRms?: number;
 }
@@ -57,6 +59,8 @@ export const TunerGauge: React.FC<TunerGaugeProps> = ({
   targetFrequency,
   isListening,
   isLockedInTune,
+  readyToAdvance = false,
+  idlePrompt,
   signalRms,
   noiseFloorRms = 0.0018,
 }) => {
@@ -77,15 +81,22 @@ export const TunerGauge: React.FC<TunerGaugeProps> = ({
   }, [animatedAngle, clampedCents, hasNote]);
 
   const absCents = Math.abs(cents);
-  let statusColor: string = COLORS.textMuted;
-  let statusBg: string = COLORS.surfaceElevated;
-  let statusLabel = isListening ? 'PLUCK A STRING' : 'TUNER PAUSED';
+  let statusColor: string = readyToAdvance ? COLORS.inTune : COLORS.textMuted;
+  let statusBg: string = readyToAdvance ? COLORS.inTuneGlow : COLORS.surfaceElevated;
+  let statusLabel = isListening
+    ? idlePrompt ?? 'PLUCK A STRING'
+    : 'TUNER PAUSED';
 
   if (hasNote) {
     if (absCents <= IN_TUNE_CENTS_THRESHOLD) {
       statusColor = COLORS.inTune;
       statusBg = COLORS.inTuneGlow;
-      statusLabel = isLockedInTune ? 'IN TUNE ✓' : 'IN TUNE';
+      statusLabel =
+        isLockedInTune && readyToAdvance
+          ? 'IN TUNE ✓  •  PLAY NEXT'
+          : isLockedInTune
+            ? 'IN TUNE ✓'
+            : 'HOLD STEADY...';
     } else if (absCents <= CLOSE_CENTS_THRESHOLD) {
       statusColor = COLORS.close;
       statusBg = COLORS.closeGlow;

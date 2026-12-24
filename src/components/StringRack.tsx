@@ -1,21 +1,24 @@
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
+import type { TunerFlowMode } from '../audio/guidedTuner';
 import { GuitarString, midiToFrequency } from '../data/tunings';
 import { COLORS } from '../theme';
 
 interface StringRackProps {
   strings: GuitarString[];
   a4Hz: number;
+  flowMode: TunerFlowMode;
+  readyToAdvance: boolean;
   activeStringNumber: number | null;
   lockedStringNumber: number | null;
   tunedStrings: Record<number, boolean>;
   playingStringNumber: number | null;
+  onChangeFlowMode: (mode: TunerFlowMode) => void;
   onSelectString: (guitarString: GuitarString) => void;
   onPlayTone: (guitarString: GuitarString) => void;
 }
 
-// Visual string thickness (string 6 is thickest wound bass string, string 1 is thinnest)
 const GAUGE_WIDTHS: Record<number, number> = {
   6: 3.8,
   5: 3.1,
@@ -28,10 +31,13 @@ const GAUGE_WIDTHS: Record<number, number> = {
 export const StringRack: React.FC<StringRackProps> = ({
   strings,
   a4Hz,
+  flowMode,
+  readyToAdvance,
   activeStringNumber,
   lockedStringNumber,
   tunedStrings,
   playingStringNumber,
+  onChangeFlowMode,
   onSelectString,
   onPlayTone,
 }) => {
@@ -46,18 +52,78 @@ export const StringRack: React.FC<StringRackProps> = ({
     );
   }
 
+  const activeStringObj = strings.find((s) => s.stringNumber === activeStringNumber) ?? null;
+
+  let headerText = 'AUTO-DETECT STRINGS';
+  if (flowMode === 'guided') {
+    if (activeStringObj && readyToAdvance) {
+      headerText = `STRING ${activeStringObj.stringNumber} TUNED ✓ • PLAY NEXT`;
+    } else if (activeStringObj) {
+      headerText = `GUIDED: STRING ${activeStringObj.stringNumber} (${activeStringObj.label})`;
+    } else {
+      headerText = 'GUIDED TUNING';
+    }
+  } else if (lockedStringNumber !== null) {
+    headerText = `LOCKED ON STRING ${lockedStringNumber}`;
+  }
+
   return (
     <View style={styles.wrapper}>
       <View style={styles.headerRow}>
-        <Text style={styles.sectionLabel}>
-          {lockedStringNumber ? `LOCKED ON STRING ${lockedStringNumber}` : 'AUTO-DETECT STRINGS'}
+        <Text
+          style={[
+            styles.sectionLabel,
+            flowMode === 'guided' && readyToAdvance && styles.sectionLabelReady,
+          ]}
+          numberOfLines={1}
+        >
+          {headerText}
         </Text>
-        <Text style={styles.hintText}>Tap peg to lock • ♪ to hear</Text>
+
+        <View style={styles.modeToggle}>
+          <Pressable
+            onPress={() => onChangeFlowMode('guided')}
+            style={[
+              styles.modePill,
+              flowMode === 'guided' && styles.modePillActive,
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel="Guided string-by-string tuning mode"
+          >
+            <Text
+              style={[
+                styles.modePillText,
+                flowMode === 'guided' && styles.modePillTextActive,
+              ]}
+            >
+              Guided
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => onChangeFlowMode('free')}
+            style={[
+              styles.modePill,
+              flowMode === 'free' && styles.modePillActive,
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel="Free auto-detect tuning mode"
+          >
+            <Text
+              style={[
+                styles.modePillText,
+                flowMode === 'free' && styles.modePillTextActive,
+              ]}
+            >
+              Free
+            </Text>
+          </Pressable>
+        </View>
       </View>
 
       <View style={styles.grid}>
         {strings.map((s) => {
-          const isLocked = lockedStringNumber === s.stringNumber;
+          const isLocked = flowMode === 'free' && lockedStringNumber === s.stringNumber;
           const isActive = activeStringNumber === s.stringNumber;
           const isTuned = Boolean(tunedStrings[s.stringNumber]);
           const isPlaying = playingStringNumber === s.stringNumber;
@@ -71,7 +137,8 @@ export const StringRack: React.FC<StringRackProps> = ({
                   styles.pegButton,
                   isActive && styles.pegButtonActive,
                   isLocked && styles.pegButtonLocked,
-                  isTuned && !isLocked && styles.pegButtonTuned,
+                  isTuned && !isLocked && !isActive && styles.pegButtonTuned,
+                  isActive && isTuned && styles.pegButtonActiveTuned,
                   pressed && styles.pressed,
                 ]}
                 accessibilityRole="button"
@@ -86,7 +153,8 @@ export const StringRack: React.FC<StringRackProps> = ({
                   style={[
                     styles.pegNote,
                     isTuned && styles.pegNoteTuned,
-                    isLocked && styles.pegNoteLocked,
+                    (isLocked || (flowMode === 'guided' && isActive && !isTuned)) &&
+                      styles.pegNoteLocked,
                   ]}
                 >
                   {s.label}
@@ -94,7 +162,6 @@ export const StringRack: React.FC<StringRackProps> = ({
 
                 <Text style={styles.pegFreq}>{freq.toFixed(0)} Hz</Text>
 
-                {/* String gauge bar */}
                 <View
                   style={[
                     styles.stringLine,
@@ -147,16 +214,42 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 10,
     paddingHorizontal: 2,
+    gap: 8,
   },
   sectionLabel: {
+    flex: 1,
     fontSize: 11,
     fontWeight: '700',
-    letterSpacing: 1,
+    letterSpacing: 0.9,
     color: COLORS.textSecondary,
   },
-  hintText: {
-    fontSize: 11,
+  sectionLabelReady: {
+    color: COLORS.inTune,
+  },
+  modeToggle: {
+    flexDirection: 'row',
+    backgroundColor: COLORS.surface,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    padding: 2,
+    gap: 2,
+  },
+  modePill: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  modePillActive: {
+    backgroundColor: 'rgba(56, 189, 248, 0.18)',
+  },
+  modePillText: {
+    fontSize: 10,
+    fontWeight: '700',
     color: COLORS.textMuted,
+  },
+  modePillTextActive: {
+    color: COLORS.accent,
   },
   grid: {
     flexDirection: 'row',
@@ -180,7 +273,7 @@ const styles = StyleSheet.create({
   },
   pegButtonActive: {
     borderColor: COLORS.accent,
-    backgroundColor: COLORS.surfaceElevated,
+    backgroundColor: 'rgba(56, 189, 248, 0.14)',
   },
   pegButtonLocked: {
     borderColor: COLORS.accent,
@@ -189,6 +282,10 @@ const styles = StyleSheet.create({
   pegButtonTuned: {
     borderColor: COLORS.inTune,
     backgroundColor: 'rgba(16, 185, 129, 0.1)',
+  },
+  pegButtonActiveTuned: {
+    borderColor: COLORS.inTune,
+    backgroundColor: 'rgba(16, 185, 129, 0.2)',
   },
   pegTopRow: {
     flexDirection: 'row',

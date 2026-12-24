@@ -332,6 +332,51 @@
       line-height: 1.4;
     }
 
+    .mode-toggle {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .mode-pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 10px;
+      font-weight: 800;
+      letter-spacing: 0.4px;
+      cursor: pointer;
+    }
+
+    .mode-pill.active {
+      background: var(--blue-glow);
+      color: var(--blue);
+    }
+
+    .rack-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 10px;
+      font-size: 11px;
+      color: var(--text-2);
+    }
+
+    .reset-link {
+      background: transparent;
+      border: none;
+      color: var(--blue);
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      padding: 2px 4px;
+    }
+
     .string-grid {
       display: grid;
       grid-template-columns: repeat(6, 1fr);
@@ -498,7 +543,7 @@
     <header class="topbar">
       <div>
         <div class="brand">FRETLINE</div>
-        <div class="subtitle">MPM DENOISED TUNER v3.2</div>
+        <div class="subtitle">MPM DENOISED TUNER v3.3</div>
       </div>
       <button id="micBtn" class="mic-btn" type="button">
         <span class="mic-dot"></span>
@@ -567,10 +612,17 @@
 
     <section class="card">
       <div class="section-head">
-        <span id="rackTitle" class="section-title">AUTO-DETECT STRINGS</span>
-        <span id="tunedCounter" class="section-title tabular">0/6 TUNED</span>
+        <span id="rackTitle" class="section-title">GUIDED: STRING 6 (E)</span>
+        <div id="flowModeToggle" class="mode-toggle">
+          <button id="modeGuidedBtn" class="mode-pill active" type="button">Guided</button>
+          <button id="modeFreeBtn" class="mode-pill" type="button">Free</button>
+        </div>
       </div>
       <div id="stringContainer"></div>
+      <div id="rackFooter" class="rack-footer">
+        <span id="tunedCounter" class="tabular">0 of 6 strings tuned</span>
+        <button id="resetProgressBtn" class="reset-link" type="button" style="display:none;">Reset</button>
+      </div>
     </section>
 
     <section class="card">
@@ -979,14 +1031,178 @@
       }
     }
 
+    // --- Guided Sequential State Machine (mirrors src/audio/guidedTuner.ts) ---
+    const GUIDED_GREEN_HOLD_MS = 500;
+    const GUIDED_SWITCH_CONFIRM_MS = 260;
+
+    function createInitialGuidedState(strings) {
+      return {
+        currentStringNumber: strings[0]?.stringNumber ?? 6,
+        tunedStrings: {},
+        readyToAdvance: false,
+        isLockedInTune: false,
+        inTuneSinceMs: null,
+        switchCandidateString: null,
+        switchCandidateSinceMs: null,
+      };
+    }
+
+    function selectGuidedStringManually(state, stringNumber) {
+      return {
+        ...state,
+        currentStringNumber: stringNumber,
+        readyToAdvance: false,
+        isLockedInTune: false,
+        inTuneSinceMs: null,
+        switchCandidateString: null,
+        switchCandidateSinceMs: null,
+      };
+    }
+
+    function findGuidedSwitchTarget(freq, currentString, strings, tunedStrings) {
+      const distCurrent = Math.abs(centsBetween(freq, midiToFreq(currentString.midi)));
+      if (distCurrent < 115) return null;
+
+      let best = null, bestDist = Infinity;
+      for (const cand of strings) {
+        if (cand.stringNumber === currentString.stringNumber) continue;
+        const dist = Math.abs(centsBetween(freq, midiToFreq(cand.midi)));
+        if (dist <= 240 && dist < distCurrent * 0.65) {
+          const isClearlyCloser = dist < bestDist - 25;
+          const isTieUntuned =
+            Math.abs(dist - bestDist) <= 25 &&
+            best !== null &&
+            !tunedStrings[cand.stringNumber] &&
+            Boolean(tunedStrings[best.stringNumber]);
+          if (best === null || isClearlyCloser || isTieUntuned) {
+            best = cand; bestDist = dist;
+          }
+        }
+      }
+      return best;
+    }
+
+    function stepGuidedState(prev, freq, nowMs, strings) {
+      const currentString = strings.find((s) => s.stringNumber === prev.currentStringNumber) || strings[0];
+      const currentTarget = midiToFreq(currentString.midi);
+
+      if (freq === null) {
+        return {
+          state: { ...prev, isLockedInTune: false, inTuneSinceMs: null, switchCandidateString: null, switchCandidateSinceMs: null },
+          activeString: currentString,
+          target: currentTarget,
+          cents: 0,
+          hasLivePitch: false,
+          changedUi: false,
+        };
+      }
+
+      if (prev.readyToAdvance) {
+        const other = findGuidedSwitchTarget(freq, currentString, strings, prev.tunedStrings);
+        if (other) {
+          if (prev.switchCandidateString === other.stringNumber && prev.switchCandidateSinceMs !== null) {
+            if (nowMs - prev.switchCandidateSinceMs >= GUIDED_SWITCH_CONFIRM_MS) {
+              const newTarget = midiToFreq(other.midi);
+              const newCents = centsBetween(freq, newTarget);
+              return {
+                state: {
+                  ...prev,
+                  currentStringNumber: other.stringNumber,
+                  readyToAdvance: Boolean(prev.tunedStrings[other.stringNumber]),
+                  isLockedInTune: false,
+                  inTuneSinceMs: Math.abs(newCents) <= 3 ? nowMs : null,
+                  switchCandidateString: null,
+                  switchCandidateSinceMs: null,
+                },
+                activeString: other,
+                target: newTarget,
+                cents: newCents,
+                hasLivePitch: true,
+                changedUi: true,
+              };
+            }
+            return {
+              state: { ...prev, inTuneSinceMs: null, isLockedInTune: false },
+              activeString: currentString,
+              target: currentTarget,
+              cents: centsBetween(freq, currentTarget),
+              hasLivePitch: true,
+              changedUi: false,
+            };
+          }
+          return {
+            state: {
+              ...prev,
+              inTuneSinceMs: null,
+              isLockedInTune: false,
+              switchCandidateString: other.stringNumber,
+              switchCandidateSinceMs: nowMs,
+            },
+            activeString: currentString,
+            target: currentTarget,
+            cents: centsBetween(freq, currentTarget),
+            hasLivePitch: true,
+            changedUi: false,
+          };
+        }
+      }
+
+      const cents = centsBetween(freq, currentTarget);
+      const inGreen = Math.abs(cents) <= 3;
+      let inTuneSinceMs = prev.inTuneSinceMs;
+      let isLockedInTune = prev.isLockedInTune;
+      let readyToAdvance = prev.readyToAdvance;
+      let tunedStrings = prev.tunedStrings;
+      let changedUi = false;
+
+      if (inGreen) {
+        if (inTuneSinceMs === null) {
+          inTuneSinceMs = nowMs;
+          isLockedInTune = false;
+        } else if (nowMs - inTuneSinceMs >= GUIDED_GREEN_HOLD_MS) {
+          if (!isLockedInTune || !readyToAdvance) changedUi = true;
+          isLockedInTune = true;
+          readyToAdvance = true;
+          if (!tunedStrings[currentString.stringNumber]) {
+            tunedStrings = { ...tunedStrings, [currentString.stringNumber]: true };
+            changedUi = true;
+          }
+        }
+      } else {
+        inTuneSinceMs = null;
+        isLockedInTune = false;
+      }
+
+      return {
+        state: {
+          ...prev,
+          tunedStrings,
+          readyToAdvance,
+          isLockedInTune,
+          inTuneSinceMs,
+          switchCandidateString: null,
+          switchCandidateSinceMs: null,
+        },
+        activeString: currentString,
+        target: currentTarget,
+        cents,
+        hasLivePitch: true,
+        changedUi,
+      };
+    }
+
     // --- UI State & 60fps Needle Animation ---
     let currentTuning = TUNINGS[0];
     let a4Hz = 440;
     let sensitivity = 'balanced';
-    let lockedStringNum = null;
-    let activeStringNum = null;
+    let flowMode = 'guided'; // 'guided' (default) | 'free'
+    let guidedState = createInitialGuidedState(currentTuning.strings);
+    let freeLockedStringNum = null;
+    let activeStringNum = guidedState.currentStringNumber;
     let playingStringNum = null;
-    let tunedMap = {};
+    let freeTunedMap = {};
+    let freeInTuneSince = null;
+    let freeLockedInTune = false;
     let audioCtx = null;
     let micStream = null;
     let wakeLock = null;
@@ -998,6 +1214,7 @@
     let targetDeg = 0;
     const tracker = new AdaptivePitchTracker(sensitivity);
 
+    const isGuidedActive = () => flowMode === 'guided' && !currentTuning.isChromatic && currentTuning.strings.length > 0;
     const midiToFreq = (m) => a4Hz * Math.pow(2, (m - 69) / 12);
     const centsBetween = (f, t) => 1200 * Math.log2(f / t);
     const rmsToDb = (v) => Math.max(-72, Math.min(0, 20 * Math.log10(Math.max(1e-5, v))));
@@ -1051,20 +1268,26 @@
       document.getElementById('clarityLabel').textContent = clarity > 0 ? `Clarity: ${Math.round(clarity * 100)}%` : 'Clarity: —';
     }
 
-    function updateGauge({ note, octave, cents, freq, target, stringNum }) {
+    function updateGauge({ note, octave, cents, freq, target, isLockedInTune = false, readyToAdvance = false, idlePrompt }) {
       const hasNote = Boolean(note && freq);
       const clamped = Math.max(-50, Math.min(50, cents || 0));
       targetDeg = hasNote ? (clamped / 50) * END : 0;
       const absC = Math.abs(cents || 0);
 
-      let color = '#64748B', bg = '#1C2230', label = isListening ? 'PLUCK A STRING' : 'TAP START TUNER TO LISTEN';
+      let color = readyToAdvance ? '#10B981' : '#64748B';
+      let bg = readyToAdvance ? 'rgba(16, 185, 129, 0.2)' : '#1C2230';
+      let label = isListening
+        ? (idlePrompt || 'PLUCK A STRING')
+        : (note ? `TAP START • READY FOR ${note}${octave ?? ''}` : 'TAP START TUNER TO LISTEN');
+
       if (hasNote) {
         if (absC <= 3) {
-          color = '#10B981'; bg = 'rgba(16, 185, 129, 0.22)'; label = 'IN TUNE ✓';
-          if (stringNum && !tunedMap[stringNum]) {
-            tunedMap[stringNum] = true;
-            renderStrings();
-          }
+          color = '#10B981'; bg = 'rgba(16, 185, 129, 0.22)';
+          label = isLockedInTune && readyToAdvance
+            ? 'IN TUNE ✓  •  PLAY NEXT'
+            : isLockedInTune
+              ? 'IN TUNE ✓'
+              : 'HOLD STEADY...';
         } else if (absC <= 15) {
           color = '#F59E0B'; bg = 'rgba(245, 158, 11, 0.18)'; label = cents < 0 ? 'TUNE UP ▲' : 'TUNE DOWN ▼';
         } else {
@@ -1081,14 +1304,16 @@
 
       const noteEl = document.getElementById('noteDisplay');
       noteEl.textContent = note ?? '—';
-      noteEl.style.color = hasNote ? (absC <= 3 ? '#10B981' : '#F8FAFC') : '#64748B';
+      noteEl.style.color = hasNote
+        ? (absC <= 3 ? '#10B981' : '#F8FAFC')
+        : (readyToAdvance ? '#10B981' : note ? '#94A3B8' : '#64748B');
       document.getElementById('octaveDisplay').textContent = octave !== null && octave !== undefined ? String(octave) : '';
 
       const pill = document.getElementById('statusPill');
       pill.textContent = label;
       pill.style.color = color;
       pill.style.background = bg;
-      pill.style.borderColor = hasNote ? color : '#252D3D';
+      pill.style.borderColor = hasNote || readyToAdvance ? color : '#252D3D';
 
       const cEl = document.getElementById('centsReadout');
       cEl.textContent = hasNote ? `${cents >= 0 ? '+' : ''}${Math.round(cents)}¢` : '—';
@@ -1097,34 +1322,92 @@
       document.getElementById('targetReadout').textContent = target ? `${target.toFixed(1)} Hz` : '— Hz';
     }
 
-    function mapFreq(freq) {
-      if (lockedStringNum !== null && !currentTuning.isChromatic) {
-        const s = currentTuning.strings.find((x) => x.stringNumber === lockedStringNum);
+    function renderIdleGauge() {
+      if (isGuidedActive()) {
+        const s = currentTuning.strings.find((x) => x.stringNumber === guidedState.currentStringNumber) || currentTuning.strings[0];
+        activeStringNum = s.stringNumber;
+        updateGauge({
+          note: s.label,
+          octave: s.octave,
+          cents: 0,
+          freq: null,
+          target: midiToFreq(s.midi),
+          isLockedInTune: false,
+          readyToAdvance: guidedState.readyToAdvance,
+          idlePrompt: guidedState.readyToAdvance
+            ? `STRING ${s.stringNumber} TUNED ✓ • PLAY NEXT`
+            : `PLUCK STRING ${s.stringNumber} (${s.label})`,
+        });
+        return;
+      }
+      if (freeLockedStringNum !== null && !currentTuning.isChromatic) {
+        const s = currentTuning.strings.find((x) => x.stringNumber === freeLockedStringNum);
         if (s) {
-          const target = midiToFreq(s.midi);
           activeStringNum = s.stringNumber;
-          return { note: s.label, octave: s.octave, cents: centsBetween(freq, target), freq, target, stringNum: s.stringNumber };
+          updateGauge({
+            note: s.label,
+            octave: s.octave,
+            cents: 0,
+            freq: null,
+            target: midiToFreq(s.midi),
+            idlePrompt: `PLUCK STRING ${s.stringNumber} (${s.label})`,
+          });
+          return;
         }
       }
-      if (!currentTuning.isChromatic && currentTuning.strings.length > 0) {
+      activeStringNum = null;
+      updateGauge({ note: null, octave: null, cents: 0, freq: null, target: null });
+    }
+
+    function mapFreeFreq(freq, nowMs) {
+      let note, octave, cents, target, stringNum = null;
+
+      if (freeLockedStringNum !== null && !currentTuning.isChromatic) {
+        const s = currentTuning.strings.find((x) => x.stringNumber === freeLockedStringNum);
+        if (s) {
+          target = midiToFreq(s.midi);
+          cents = centsBetween(freq, target);
+          note = s.label; octave = s.octave; stringNum = s.stringNumber;
+        }
+      }
+      if (!note && !currentTuning.isChromatic && currentTuning.strings.length > 0) {
         let best = currentTuning.strings[0], bestC = centsBetween(freq, midiToFreq(best.midi));
         for (const s of currentTuning.strings) {
           const c = centsBetween(freq, midiToFreq(s.midi));
           if (Math.abs(c) < Math.abs(bestC)) { best = s; bestC = c; }
         }
         if (Math.abs(bestC) <= 220) {
-          activeStringNum = best.stringNumber;
-          return { note: best.label, octave: best.octave, cents: bestC, freq, target: midiToFreq(best.midi), stringNum: best.stringNumber };
+          note = best.label; octave = best.octave; cents = bestC;
+          target = midiToFreq(best.midi); stringNum = best.stringNumber;
         }
       }
-      const midi = Math.round(69 + 12 * Math.log2(freq / a4Hz));
-      const target = midiToFreq(midi);
-      activeStringNum = null;
-      return {
-        note: NOTE_NAMES[((midi % 12) + 12) % 12],
-        octave: Math.floor(midi / 12) - 1,
-        cents: centsBetween(freq, target), freq, target, stringNum: null,
-      };
+      if (!note) {
+        const midi = Math.round(69 + 12 * Math.log2(freq / a4Hz));
+        target = midiToFreq(midi);
+        note = NOTE_NAMES[((midi % 12) + 12) % 12];
+        octave = Math.floor(midi / 12) - 1;
+        cents = centsBetween(freq, target);
+      }
+
+      activeStringNum = stringNum;
+
+      if (Math.abs(cents) <= 3) {
+        if (freeInTuneSince === null) {
+          freeInTuneSince = nowMs;
+          freeLockedInTune = false;
+        } else if (nowMs - freeInTuneSince >= GUIDED_GREEN_HOLD_MS) {
+          freeLockedInTune = true;
+          if (stringNum && !freeTunedMap[stringNum]) {
+            freeTunedMap[stringNum] = true;
+            renderStrings();
+          }
+        }
+      } else {
+        freeInTuneSince = null;
+        freeLockedInTune = false;
+      }
+
+      return { note, octave, cents, freq, target, isLockedInTune: freeLockedInTune, readyToAdvance: false };
     }
 
     function ensureAudioContext() {
@@ -1168,10 +1451,7 @@
     async function stopMic() {
       isListening = false;
       cancelAnimationFrame(rafId);
-      if (calTimerId) {
-        clearTimeout(calTimerId);
-        calTimerId = null;
-      }
+      if (calTimerId) { clearTimeout(calTimerId); calTimerId = null; }
       if (isCalibratingRoom) {
         isCalibratingRoom = false;
         tracker.finishCalibration();
@@ -1186,11 +1466,12 @@
         wakeLock = null;
       }
       tracker.reset();
+      freeInTuneSince = null; freeLockedInTune = false;
       targetDeg = 0; displayDeg = 0;
       document.getElementById('needleAnchor').style.transform = 'rotate(0deg)';
       document.getElementById('micBtn').classList.remove('live');
       document.getElementById('micLabel').textContent = 'START TUNER';
-      updateGauge({ note: null, octave: null, cents: 0, freq: null, target: null, stringNum: null });
+      renderIdleGauge();
     }
 
     async function startMic() {
@@ -1229,6 +1510,7 @@
         hideBanner();
         document.getElementById('micBtn').classList.add('live');
         document.getElementById('micLabel').textContent = 'LIVE';
+        renderIdleGauge();
 
         const needleEl = document.getElementById('needleAnchor');
         const loop = (now) => {
@@ -1241,15 +1523,42 @@
             const frame = tracker.process(buf, ctx.sampleRate, dt);
             updateMeter(frame.rms, frame.noiseFloorRms, frame.clarity);
 
-            if (frame.frequency !== null) {
-              lastValidAt = now;
-              const prevActive = activeStringNum;
-              const mapped = mapFreq(frame.frequency);
-              updateGauge(mapped);
-              if (prevActive !== activeStringNum) renderStrings();
-            } else if (now - lastValidAt > 650) {
-              if (activeStringNum !== null) { activeStringNum = null; renderStrings(); }
-              updateGauge({ note: null, octave: null, cents: 0, freq: null, target: null, stringNum: null });
+            if (isGuidedActive()) {
+              if (frame.frequency !== null) {
+                lastValidAt = now;
+                const out = stepGuidedState(guidedState, frame.frequency, now, currentTuning.strings);
+                guidedState = out.state;
+                activeStringNum = out.activeString.stringNumber;
+                updateGauge({
+                  note: out.activeString.label,
+                  octave: out.activeString.octave,
+                  cents: out.cents,
+                  freq: frame.frequency,
+                  target: out.target,
+                  isLockedInTune: guidedState.isLockedInTune,
+                  readyToAdvance: guidedState.readyToAdvance,
+                });
+                if (out.changedUi) renderStrings();
+              } else if (now - lastValidAt > 650) {
+                const out = stepGuidedState(guidedState, null, now, currentTuning.strings);
+                guidedState = out.state;
+                renderIdleGauge();
+              }
+            } else {
+              if (frame.frequency !== null) {
+                lastValidAt = now;
+                const prevActive = activeStringNum;
+                const mapped = mapFreeFreq(frame.frequency, now);
+                updateGauge(mapped);
+                if (prevActive !== activeStringNum) renderStrings();
+              } else if (now - lastValidAt > 650) {
+                freeInTuneSince = null; freeLockedInTune = false;
+                if (activeStringNum !== null && freeLockedStringNum === null) {
+                  activeStringNum = null;
+                  renderStrings();
+                }
+                renderIdleGauge();
+              }
             }
           }
 
@@ -1282,14 +1591,8 @@
       sensitivity = mode;
       tracker.setMode(mode);
 
-      if (calTimerId) {
-        clearTimeout(calTimerId);
-        calTimerId = null;
-      }
-      if (bannerTimerId) {
-        clearTimeout(bannerTimerId);
-        bannerTimerId = null;
-      }
+      if (calTimerId) { clearTimeout(calTimerId); calTimerId = null; }
+      if (bannerTimerId) { clearTimeout(bannerTimerId); bannerTimerId = null; }
 
       if (!isListening) {
         renderSensitivity();
@@ -1344,22 +1647,81 @@
       desc.style.color = isCalibratingRoom ? 'var(--amber)' : 'var(--muted)';
     }
 
+    function setFlowMode(nextMode) {
+      flowMode = nextMode;
+      if (nextMode === 'guided' && !currentTuning.isChromatic) {
+        guidedState = {
+          ...createInitialGuidedState(currentTuning.strings),
+          tunedStrings: { ...freeTunedMap, ...guidedState.tunedStrings },
+        };
+      }
+      renderStrings();
+      renderIdleGauge();
+    }
+
+    document.getElementById('modeGuidedBtn').addEventListener('click', () => setFlowMode('guided'));
+    document.getElementById('modeFreeBtn').addEventListener('click', () => setFlowMode('free'));
+
+    document.getElementById('resetProgressBtn').addEventListener('click', () => {
+      guidedState = createInitialGuidedState(currentTuning.strings);
+      freeLockedStringNum = null;
+      freeTunedMap = {};
+      freeInTuneSince = null;
+      freeLockedInTune = false;
+      renderStrings();
+      renderIdleGauge();
+    });
+
     function renderStrings() {
       const container = document.getElementById('stringContainer');
       const title = document.getElementById('rackTitle');
       const counter = document.getElementById('tunedCounter');
+      const toggle = document.getElementById('flowModeToggle');
+      const footer = document.getElementById('rackFooter');
+      const resetBtn = document.getElementById('resetProgressBtn');
       container.innerHTML = '';
 
       if (currentTuning.isChromatic) {
         title.textContent = 'CHROMATIC MODE';
-        counter.textContent = 'ALL 12 NOTES';
+        title.style.color = 'var(--text-2)';
+        toggle.style.display = 'none';
+        footer.style.display = 'none';
         container.innerHTML = '<div class="chromatic-msg">Automatically detects any note across guitar, bass, ukulele, and other instruments.</div>';
         return;
       }
 
-      title.textContent = lockedStringNum ? `LOCKED ON STRING ${lockedStringNum}` : 'AUTO-DETECT STRINGS';
-      const tunedCount = Object.values(tunedMap).filter(Boolean).length;
-      counter.textContent = `${tunedCount}/6 TUNED`;
+      toggle.style.display = 'inline-flex';
+      footer.style.display = 'flex';
+      document.getElementById('modeGuidedBtn').classList.toggle('active', flowMode === 'guided');
+      document.getElementById('modeFreeBtn').classList.toggle('active', flowMode === 'free');
+
+      const guided = isGuidedActive();
+      const tunedSrc = guided ? guidedState.tunedStrings : freeTunedMap;
+      const curStr = currentTuning.strings.find((s) => s.stringNumber === (guided ? guidedState.currentStringNumber : activeStringNum));
+
+      if (guided) {
+        if (curStr && guidedState.readyToAdvance) {
+          title.textContent = `STRING ${curStr.stringNumber} TUNED ✓ • PLAY NEXT`;
+          title.style.color = 'var(--green)';
+        } else if (curStr) {
+          title.textContent = `GUIDED: STRING ${curStr.stringNumber} (${curStr.label})`;
+          title.style.color = 'var(--text-2)';
+        }
+      } else {
+        title.textContent = freeLockedStringNum ? `LOCKED ON STRING ${freeLockedStringNum}` : 'FREE AUTO-DETECT';
+        title.style.color = 'var(--text-2)';
+      }
+
+      const tunedCount = Object.values(tunedSrc).filter(Boolean).length;
+      counter.textContent = tunedCount === currentTuning.strings.length
+        ? 'All 6 strings tuned ✓'
+        : `${tunedCount} of ${currentTuning.strings.length} strings tuned`;
+
+      const showReset =
+        tunedCount > 0 ||
+        (guided && guidedState.currentStringNumber !== currentTuning.strings[0]?.stringNumber) ||
+        (!guided && freeLockedStringNum !== null);
+      resetBtn.style.display = showReset ? 'inline-block' : 'none';
 
       const grid = document.createElement('div');
       grid.className = 'string-grid';
@@ -1369,9 +1731,11 @@
         const col = document.createElement('div');
         col.className = 'string-col';
 
-        const isLocked = lockedStringNum === s.stringNumber;
-        const isActive = activeStringNum === s.stringNumber;
-        const isTuned = Boolean(tunedMap[s.stringNumber]);
+        const isLocked = !guided && freeLockedStringNum === s.stringNumber;
+        const isActive = guided
+          ? guidedState.currentStringNumber === s.stringNumber
+          : activeStringNum === s.stringNumber;
+        const isTuned = Boolean(tunedSrc[s.stringNumber]);
         const isPlaying = playingStringNum === s.stringNumber;
 
         const peg = document.createElement('button');
@@ -1384,8 +1748,15 @@
           <span class="peg-wire" style="height:${gauges[s.stringNumber] || 2}px"></span>
         `;
         peg.addEventListener('click', () => {
-          lockedStringNum = lockedStringNum === s.stringNumber ? null : s.stringNumber;
-          renderStrings();
+          if (guided) {
+            guidedState = selectGuidedStringManually(guidedState, s.stringNumber);
+            renderStrings();
+            renderIdleGauge();
+          } else {
+            freeLockedStringNum = freeLockedStringNum === s.stringNumber ? null : s.stringNumber;
+            renderStrings();
+            if (!isListening) renderIdleGauge();
+          }
         });
 
         const tone = document.createElement('button');
@@ -1412,16 +1783,21 @@
     });
     select.addEventListener('change', (e) => {
       currentTuning = TUNINGS.find((t) => t.id === e.target.value) || TUNINGS[0];
-      lockedStringNum = null;
-      activeStringNum = null;
-      tunedMap = {};
+      guidedState = createInitialGuidedState(currentTuning.strings);
+      freeLockedStringNum = null;
+      activeStringNum = isGuidedActive() ? guidedState.currentStringNumber : null;
+      freeTunedMap = {};
+      freeInTuneSince = null;
+      freeLockedInTune = false;
       renderStrings();
+      renderIdleGauge();
     });
 
     const setA4 = (val) => {
       a4Hz = Math.max(430, Math.min(450, val));
       document.getElementById('a4Reset').textContent = `${a4Hz} Hz`;
       renderStrings();
+      if (!isListening) renderIdleGauge();
     };
     document.getElementById('a4Minus').addEventListener('click', () => setA4(a4Hz - 1));
     document.getElementById('a4Plus').addEventListener('click', () => setA4(a4Hz + 1));
@@ -1429,6 +1805,7 @@
 
     renderSensitivity();
     renderStrings();
+    renderIdleGauge();
     updateMeter(0.0002, tracker.noiseFloorRms, 0);
   </script>
 </body>

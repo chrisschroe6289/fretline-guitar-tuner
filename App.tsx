@@ -5,6 +5,13 @@ import * as Haptics from 'expo-haptics';
 import { useKeepAwake } from 'expo-keep-awake';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 
+import {
+  GuidedTunerState,
+  TunerFlowMode,
+  createInitialGuidedState,
+  selectGuidedStringManually,
+  stepGuidedTuner,
+} from './src/audio/guidedTuner';
 import { SensitivityMode } from './src/audio/pitchDetection';
 import { guitarToneGenerator } from './src/audio/toneGenerator';
 import { usePitchDetector } from './src/audio/usePitchDetector';
@@ -23,7 +30,7 @@ import {
 } from './src/data/tunings';
 import { COLORS, IN_TUNE_CENTS_THRESHOLD } from './src/theme';
 
-const LOCK_HOLD_MS = 450;
+const FREE_LOCK_HOLD_MS = 500;
 
 function TunerScreen() {
   useKeepAwake();
@@ -31,14 +38,25 @@ function TunerScreen() {
   const [tuning, setTuning] = useState<TuningPreset>(TUNING_PRESETS[0]);
   const [a4Hz, setA4Hz] = useState<number>(DEFAULT_A4_HZ);
   const [sensitivity, setSensitivity] = useState<SensitivityMode>('balanced');
-  const [lockedStringNumber, setLockedStringNumber] = useState<number | null>(null);
-  const [tunedStrings, setTunedStrings] = useState<Record<number, boolean>>({});
+  const [flowMode, setFlowMode] = useState<TunerFlowMode>('guided');
+
+  // Guided mode state (starts on String 6, e.g. E6)
+  const [guidedState, setGuidedState] = useState<GuidedTunerState>(() =>
+    createInitialGuidedState(TUNING_PRESETS[0].strings)
+  );
+  const guidedStateRef = useRef<GuidedTunerState>(guidedState);
+  guidedStateRef.current = guidedState;
+
+  // Free mode state
+  const [freeLockedStringNumber, setFreeLockedStringNumber] = useState<number | null>(null);
+  const [freeTunedStrings, setFreeTunedStrings] = useState<Record<number, boolean>>({});
+  const [freeLockedInTune, setFreeLockedInTune] = useState<boolean>(false);
+
   const [playingStringNumber, setPlayingStringNumber] = useState<number | null>(null);
   const [pickerOpen, setPickerOpen] = useState<boolean>(false);
-  const [isLockedInTune, setIsLockedInTune] = useState<boolean>(false);
 
-  const inTuneSinceRef = useRef<number | null>(null);
-  const lastHapticKeyRef = useRef<string | null>(null);
+  const freeInTuneSinceRef = useRef<number | null>(null);
+  const lastFreeHapticKeyRef = useRef<string | null>(null);
   const toneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const {
@@ -55,22 +73,78 @@ function TunerScreen() {
     openSettings,
   } = usePitchDetector(true, sensitivity);
 
-  const lockedString = useMemo(
-    () => tuning.strings.find((s) => s.stringNumber === lockedStringNumber) ?? null,
-    [tuning.strings, lockedStringNumber]
+  const isGuidedActive = flowMode === 'guided' && !tuning.isChromatic && tuning.strings.length > 0;
+
+  // Step Guided state machine on every pitch update.
+  useEffect(() => {
+    if (!isGuidedActive) {
+      return;
+    }
+
+    const out = stepGuidedTuner(
+      guidedStateRef.current,
+      frequency,
+      Date.now(),
+      tuning.strings,
+      a4Hz
+    );
+    guidedStateRef.current = out.state;
+    setGuidedState(out.state);
+
+    if (out.justLockedInTune && Platform.OS !== 'web') {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    } else if (out.justSwitchedString && Platform.OS !== 'web') {
+      void Haptics.selectionAsync();
+    }
+  }, [frequency, isGuidedActive, tuning.strings, a4Hz]);
+
+  const freeLockedString = useMemo(
+    () => tuning.strings.find((s) => s.stringNumber === freeLockedStringNumber) ?? null,
+    [tuning.strings, freeLockedStringNumber]
   );
 
-  // Derive note name, octave, target frequency, cents offset, and active string.
+  // Derive gauge reading for either Guided or Free/Chromatic mode.
   const reading = useMemo(() => {
-    if (frequency === null) {
-      if (lockedString) {
+    if (isGuidedActive) {
+      const currentString =
+        tuning.strings.find((s) => s.stringNumber === guidedState.currentStringNumber) ??
+        tuning.strings[0];
+      const targetFrequency = midiToFrequency(currentString.midi, a4Hz);
+      if (frequency === null) {
         return {
-          noteName: lockedString.label,
-          octave: lockedString.octave,
+          noteName: currentString.label,
+          octave: currentString.octave,
           cents: 0,
-          targetFrequency: midiToFrequency(lockedString.midi, a4Hz),
-          activeStringNumber: lockedString.stringNumber,
+          targetFrequency,
+          activeStringNumber: currentString.stringNumber,
           hasLivePitch: false,
+          idlePrompt: guidedState.readyToAdvance
+            ? `STRING ${currentString.stringNumber} TUNED ✓ • PLAY NEXT`
+            : `PLUCK STRING ${currentString.stringNumber} (${currentString.label})`,
+        };
+      }
+      return {
+        noteName: currentString.label,
+        octave: currentString.octave,
+        cents: centsBetween(frequency, targetFrequency),
+        targetFrequency,
+        activeStringNumber: currentString.stringNumber,
+        hasLivePitch: true,
+        idlePrompt: undefined,
+      };
+    }
+
+    // Free / Chromatic mode
+    if (frequency === null) {
+      if (freeLockedString) {
+        return {
+          noteName: freeLockedString.label,
+          octave: freeLockedString.octave,
+          cents: 0,
+          targetFrequency: midiToFrequency(freeLockedString.midi, a4Hz),
+          activeStringNumber: freeLockedString.stringNumber,
+          hasLivePitch: false,
+          idlePrompt: `PLUCK STRING ${freeLockedString.stringNumber} (${freeLockedString.label})`,
         };
       }
       return {
@@ -80,19 +154,20 @@ function TunerScreen() {
         targetFrequency: null,
         activeStringNumber: null,
         hasLivePitch: false,
+        idlePrompt: 'PLUCK A STRING',
       };
     }
 
-    if (lockedString) {
-      const targetFrequency = midiToFrequency(lockedString.midi, a4Hz);
-      const cents = centsBetween(frequency, targetFrequency);
+    if (freeLockedString) {
+      const targetFrequency = midiToFrequency(freeLockedString.midi, a4Hz);
       return {
-        noteName: lockedString.label,
-        octave: lockedString.octave,
-        cents,
+        noteName: freeLockedString.label,
+        octave: freeLockedString.octave,
+        cents: centsBetween(frequency, targetFrequency),
         targetFrequency,
-        activeStringNumber: lockedString.stringNumber,
+        activeStringNumber: freeLockedString.stringNumber,
         hasLivePitch: true,
+        idlePrompt: undefined,
       };
     }
 
@@ -106,6 +181,7 @@ function TunerScreen() {
           targetFrequency: nearest.targetFrequency,
           activeStringNumber: nearest.string.stringNumber,
           hasLivePitch: true,
+          idlePrompt: undefined,
         };
       }
     }
@@ -118,29 +194,37 @@ function TunerScreen() {
       targetFrequency: chromatic.targetFrequency,
       activeStringNumber: null,
       hasLivePitch: true,
+      idlePrompt: undefined,
     };
-  }, [frequency, lockedString, tuning, a4Hz]);
+  }, [isGuidedActive, tuning, guidedState, frequency, a4Hz, freeLockedString]);
 
-  // Track sustained in-tune stability to fire Taptic Engine lock feedback & mark tuned string.
+  // Free-mode green lock & haptic tracking.
   useEffect(() => {
+    if (isGuidedActive) {
+      return;
+    }
+
     if (!reading.hasLivePitch || Math.abs(reading.cents) > IN_TUNE_CENTS_THRESHOLD) {
-      inTuneSinceRef.current = null;
-      setIsLockedInTune(false);
+      freeInTuneSinceRef.current = null;
+      setFreeLockedInTune(false);
+      if (!reading.hasLivePitch) {
+        lastFreeHapticKeyRef.current = null;
+      }
       return;
     }
 
     const now = Date.now();
-    if (inTuneSinceRef.current === null) {
-      inTuneSinceRef.current = now;
+    if (freeInTuneSinceRef.current === null) {
+      freeInTuneSinceRef.current = now;
       return;
     }
 
-    if (now - inTuneSinceRef.current >= LOCK_HOLD_MS) {
-      setIsLockedInTune(true);
+    if (now - freeInTuneSinceRef.current >= FREE_LOCK_HOLD_MS) {
+      setFreeLockedInTune(true);
 
       const lockKey = `${tuning.id}-${reading.activeStringNumber ?? reading.noteName}`;
-      if (lastHapticKeyRef.current !== lockKey) {
-        lastHapticKeyRef.current = lockKey;
+      if (lastFreeHapticKeyRef.current !== lockKey) {
+        lastFreeHapticKeyRef.current = lockKey;
         if (Platform.OS !== 'web') {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         }
@@ -148,17 +232,10 @@ function TunerScreen() {
 
       if (reading.activeStringNumber !== null) {
         const strNum = reading.activeStringNumber;
-        setTunedStrings((prev) => (prev[strNum] ? prev : { ...prev, [strNum]: true }));
+        setFreeTunedStrings((prev) => (prev[strNum] ? prev : { ...prev, [strNum]: true }));
       }
     }
-  }, [reading, tuning.id]);
-
-  // Reset haptic latch once pitch drops out so retuning the same string fires haptics again.
-  useEffect(() => {
-    if (!reading.hasLivePitch) {
-      lastHapticKeyRef.current = null;
-    }
-  }, [reading.hasLivePitch]);
+  }, [isGuidedActive, reading, tuning.id]);
 
   useEffect(() => {
     return () => {
@@ -171,22 +248,52 @@ function TunerScreen() {
 
   const handleSelectTuning = useCallback((nextTuning: TuningPreset) => {
     setTuning(nextTuning);
-    setLockedStringNumber(null);
-    setTunedStrings({});
-    lastHapticKeyRef.current = null;
+    const freshGuided = createInitialGuidedState(nextTuning.strings);
+    guidedStateRef.current = freshGuided;
+    setGuidedState(freshGuided);
+    setFreeLockedStringNumber(null);
+    setFreeTunedStrings({});
+    lastFreeHapticKeyRef.current = null;
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync();
     }
   }, []);
 
-  const handleSelectString = useCallback((guitarString: GuitarString) => {
-    setLockedStringNumber((prev) =>
-      prev === guitarString.stringNumber ? null : guitarString.stringNumber
-    );
-    if (Platform.OS !== 'web') {
-      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    }
-  }, []);
+  const handleChangeFlowMode = useCallback(
+    (nextMode: TunerFlowMode) => {
+      setFlowMode(nextMode);
+      if (nextMode === 'guided') {
+        const synced: GuidedTunerState = {
+          ...createInitialGuidedState(tuning.strings),
+          tunedStrings: { ...freeTunedStrings, ...guidedStateRef.current.tunedStrings },
+        };
+        guidedStateRef.current = synced;
+        setGuidedState(synced);
+      }
+      if (Platform.OS !== 'web') {
+        void Haptics.selectionAsync();
+      }
+    },
+    [freeTunedStrings, tuning.strings]
+  );
+
+  const handleSelectString = useCallback(
+    (guitarString: GuitarString) => {
+      if (isGuidedActive) {
+        const next = selectGuidedStringManually(guidedStateRef.current, guitarString.stringNumber);
+        guidedStateRef.current = next;
+        setGuidedState(next);
+      } else {
+        setFreeLockedStringNumber((prev) =>
+          prev === guitarString.stringNumber ? null : guitarString.stringNumber
+        );
+      }
+      if (Platform.OS !== 'web') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+    },
+    [isGuidedActive]
+  );
 
   const handlePlayTone = useCallback(
     async (guitarString: GuitarString) => {
@@ -231,7 +338,16 @@ function TunerScreen() {
     [calibrateRoomNoise, isListening, start]
   );
 
-  const tunedCount = Object.values(tunedStrings).filter(Boolean).length;
+  const handleResetProgress = useCallback(() => {
+    const freshGuided = createInitialGuidedState(tuning.strings);
+    guidedStateRef.current = freshGuided;
+    setGuidedState(freshGuided);
+    setFreeLockedStringNumber(null);
+    setFreeTunedStrings({});
+  }, [tuning.strings]);
+
+  const activeTunedStrings = isGuidedActive ? guidedState.tunedStrings : freeTunedStrings;
+  const tunedCount = Object.values(activeTunedStrings).filter(Boolean).length;
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'bottom']}>
@@ -308,7 +424,9 @@ function TunerScreen() {
             frequency={reading.hasLivePitch ? frequency : null}
             targetFrequency={reading.targetFrequency}
             isListening={isListening}
-            isLockedInTune={isLockedInTune}
+            isLockedInTune={isGuidedActive ? guidedState.isLockedInTune : freeLockedInTune}
+            readyToAdvance={isGuidedActive ? guidedState.readyToAdvance : false}
+            idlePrompt={reading.idlePrompt}
             signalRms={rms}
             noiseFloorRms={noiseFloorRms}
           />
@@ -319,10 +437,13 @@ function TunerScreen() {
           <StringRack
             strings={tuning.strings}
             a4Hz={a4Hz}
+            flowMode={flowMode}
+            readyToAdvance={isGuidedActive ? guidedState.readyToAdvance : false}
             activeStringNumber={reading.activeStringNumber}
-            lockedStringNumber={lockedStringNumber}
-            tunedStrings={tunedStrings}
+            lockedStringNumber={isGuidedActive ? null : freeLockedStringNumber}
+            tunedStrings={activeTunedStrings}
             playingStringNumber={playingStringNumber}
+            onChangeFlowMode={handleChangeFlowMode}
             onSelectString={handleSelectString}
             onPlayTone={handlePlayTone}
           />
@@ -335,13 +456,10 @@ function TunerScreen() {
                   : `${tunedCount} of ${tuning.strings.length} strings tuned`}
               </Text>
 
-              {(lockedStringNumber !== null || tunedCount > 0) && (
-                <Pressable
-                  onPress={() => {
-                    setLockedStringNumber(null);
-                    setTunedStrings({});
-                  }}
-                >
+              {(tunedCount > 0 ||
+                (isGuidedActive && guidedState.currentStringNumber !== tuning.strings[0]?.stringNumber) ||
+                (!isGuidedActive && freeLockedStringNumber !== null)) && (
+                <Pressable onPress={handleResetProgress}>
                   <Text style={styles.resetLink}>Reset</Text>
                 </Pressable>
               )}
